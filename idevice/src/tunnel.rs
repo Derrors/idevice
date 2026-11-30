@@ -13,7 +13,7 @@ use crate::{IdeviceError, ReadWrite};
 
 const CDTUNNEL_MAGIC: &[u8] = b"CDTunnel";
 const IPV6_HEADER_SIZE: usize = 40;
-const DEFAULT_MTU: u16 = 16000;
+pub(crate) const DEFAULT_MTU: u16 = 16000;
 
 /// Result of the CDTunnel handshake containing network configuration.
 #[derive(Debug, Clone)]
@@ -44,10 +44,17 @@ pub struct CdTunnel<R: ReadWrite> {
 impl<R: ReadWrite> CdTunnel<R> {
     /// Perform the CDTunnel handshake on an already-connected (and optionally
     /// TLS-wrapped) stream. Returns a tunnel ready for packet I/O.
-    pub async fn handshake(mut stream: R) -> Result<Self, IdeviceError> {
+    pub async fn handshake(stream: R) -> Result<Self, IdeviceError> {
+        Self::handshake_with_mtu(stream, DEFAULT_MTU).await
+    }
+
+    pub(crate) async fn handshake_with_mtu(
+        mut stream: R,
+        requested_mtu: u16,
+    ) -> Result<Self, IdeviceError> {
         let request = serde_json::json!({
             "type": "clientHandshakeRequest",
-            "mtu": DEFAULT_MTU
+            "mtu": requested_mtu
         });
         let body = serde_json::to_vec(&request)?;
 
@@ -95,7 +102,13 @@ impl<R: ReadWrite> CdTunnel<R> {
         let mtu = client_params
             .get("mtu")
             .and_then(|m| m.as_u64())
-            .unwrap_or(1500) as u16;
+            .unwrap_or(1500)
+            .min(u64::from(requested_mtu)) as u16;
+        if mtu < 1280 {
+            return Err(IdeviceError::UnexpectedResponse(
+                "invalid IPv6 tunnel MTU".into(),
+            ));
+        }
 
         let server_address = response
             .get("serverAddress")

@@ -4,7 +4,7 @@
 //! connections to iOS devices over USB and network and pairing files
 
 use std::{
-    net::{AddrParseError, IpAddr, SocketAddr},
+    net::{AddrParseError, SocketAddr},
     pin::Pin,
     str::FromStr,
 };
@@ -36,7 +36,7 @@ pub enum Connection {
     /// Connected via USB
     Usb,
     /// Connected via network with specific IP address
-    Network(IpAddr),
+    Network(SocketAddr),
     /// Unknown connection type with description
     Unknown(String),
 }
@@ -499,6 +499,8 @@ impl UsbmuxdDevice {
             tag: self.device_id,
             udid: self.udid.clone(),
             device_id: self.device_id,
+            connection_type: self.connection_type.clone(),
+            network_session: Default::default(),
             label,
         }
     }

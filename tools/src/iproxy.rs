@@ -176,13 +176,13 @@ async fn connect_to_device(
     port: u16,
     usbmuxd_addr: &UsbmuxdAddr,
 ) -> Result<Box<dyn ReadWrite>, Box<dyn std::error::Error + Send + Sync>> {
-    match &device.connection_type {
-        Connection::Network(ip_addr) => {
+    match device.connection_type {
+        Connection::Network(mut socket_addr) => {
             info!(
                 "Requesting connection to NETWORK device {} (serial: {}), port {}",
-                ip_addr, device.udid, port
+                socket_addr, device.udid, port
             );
-            let socket_addr = SocketAddr::new(*ip_addr, port);
+            socket_addr.set_port(port);
             let stream = TcpStream::connect(socket_addr).await?;
             Ok(Box::new(stream) as Box<dyn ReadWrite>)
         }
@@ -202,7 +202,7 @@ async fn connect_to_device(
                 None => Err("Unable to get device socket".into()),
             }
         }
-        Connection::Unknown(desc) => Err(format!("Unsupported connection type: {}", desc).into()),
+        Connection::Unknown(ref desc) => Err(format!("Unsupported connection type: {}", desc).into()),
     }
 }
 

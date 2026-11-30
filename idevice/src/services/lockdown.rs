@@ -252,16 +252,20 @@ impl LockdownClient {
             return Err(IdeviceError::NoEstablishedConnection);
         }
 
-        let legacy = self
-            .get_value(Some("ProductVersion"), None)
-            .await
-            .ok()
-            .as_ref()
-            .and_then(|x| x.as_string())
-            .and_then(|x| x.split(".").next())
-            .and_then(|x| x.parse::<u8>().ok())
-            .map(|x| x < 5)
-            .unwrap_or(false);
+        // Network control supports modern iOS. No version lookup before TLS.
+        let legacy = if self.idevice.network_session.is_some() {
+            false
+        } else {
+            self.get_value(Some("ProductVersion"), None)
+                .await
+                .ok()
+                .as_ref()
+                .and_then(|x| x.as_string())
+                .and_then(|x| x.split(".").next())
+                .and_then(|x| x.parse::<u8>().ok())
+                .map(|x| x < 5)
+                .unwrap_or(false)
+        };
 
         let request = crate::plist!({
             "Label": self.idevice.label.clone(),
@@ -272,21 +276,23 @@ impl LockdownClient {
         });
         self.idevice.send_plist(request).await?;
 
-        let response = self.idevice.read_plist().await?;
-        match response.get("EnableSessionSSL") {
-            Some(plist::Value::Boolean(enable)) => {
-                if !enable {
-                    return Err(IdeviceError::UnexpectedResponse(
-                        "EnableSessionSSL is false in StartSession response".into(),
-                    ));
-                }
-            }
-            _ => {
-                return Err(IdeviceError::UnexpectedResponse(
+        let response = self.idevice.read_plist().await.and_then(|response| {
+            match response.get("EnableSessionSSL").and_then(plist::Value::as_boolean) {
+                Some(true) => Ok(response),
+                Some(false) => Err(IdeviceError::UnexpectedResponse(
+                    "EnableSessionSSL is false in StartSession response".into(),
+                )),
+                None => Err(IdeviceError::UnexpectedResponse(
                     "missing EnableSessionSSL in StartSession response".into(),
-                ));
+                )),
             }
-        }
+        });
+        let response = response.inspect_err(|_| {
+            if let Some(session) = &self.idevice.network_session {
+                session.defer_retry();
+                self.idevice.socket.take();
+            }
+        })?;
 
         // Capture the SessionID so we can later formally StopSession (see `stop_session`).
         self.session_id = response
@@ -384,6 +390,11 @@ impl LockdownClient {
             _ => false, // over USB, this option won't exist
         };
 
+        // Some services use plaintext on USB. Never hand an off-tunnel
+        // network port with those semantics to a caller.
+        if self.idevice.network_session.is_some() && !ssl {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         match response.get("Port") {
             Some(plist::Value::Integer(port)) => {
                 if let Some(port) = port.as_unsigned() {

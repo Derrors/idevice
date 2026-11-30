@@ -11,6 +11,7 @@ pub mod darwin_errno;
 pub mod http;
 #[cfg(feature = "mdns")]
 pub mod mdns;
+pub mod network_session;
 mod obfuscation;
 pub mod pairing_file;
 pub mod provider;
@@ -58,7 +59,7 @@ use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
 use rustls::{crypto::CryptoProvider, pki_types::ServerName};
 use std::io::{self, BufWriter};
-#[cfg(feature = "rustls")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -97,6 +98,14 @@ pub trait IdeviceService: Sized {
     // │ │ │    `#[warn(async_fn_in_trait)]` on by default rustc (async_fn_in_trait) [66, 5]
     #[allow(async_fn_in_trait)]
     async fn connect(provider: &dyn IdeviceProvider) -> Result<Self, IdeviceError> {
+        Self::from_stream(Self::connect_service_socket(provider).await?).await
+    }
+
+    /// Open the negotiated service socket before the service-specific handshake.
+    #[allow(async_fn_in_trait)]
+    async fn connect_service_socket(
+        provider: &dyn IdeviceProvider,
+    ) -> Result<Idevice, IdeviceError> {
         let mut lockdown = LockdownClient::connect(provider).await?;
 
         let legacy = lockdown
@@ -123,7 +132,7 @@ pub trait IdeviceService: Sized {
 
         lockdown.shutdown().await?;
 
-        Self::from_stream(idevice).await
+        Ok(idevice)
     }
 
     #[allow(async_fn_in_trait)]
@@ -249,6 +258,10 @@ pub struct Idevice {
     label: String,
     /// Cached device UDID for convenience in higher-level protocols
     udid: Option<String>,
+    /// Present for off-tunnel network connections. Once identity verification fails,
+    /// sibling connections from this provider must stop too.
+    network_session: Option<network_session::NetworkSession>,
+    tls_active: bool,
 }
 
 impl Idevice {
@@ -262,10 +275,30 @@ impl Idevice {
             socket: Some(socket),
             label: label.into(),
             udid: None,
+            network_session: None,
+            tls_active: false,
+        }
+    }
+
+    /// Apply the network lockdown policy shared by all connections on this attachment.
+    pub fn require_network_tls(&mut self, session: network_session::NetworkSession) {
+        self.network_session = Some(session);
+    }
+
+    fn awaiting_network_tls(&self) -> bool {
+        self.network_session.is_some() && !self.tls_active
+    }
+
+    fn record_identity_failure(&self) {
+        if let Some(session) = &self.network_session {
+            session.reject_identity();
         }
     }
 
     pub fn get_socket(self) -> Option<Box<dyn ReadWrite>> {
+        if self.awaiting_network_tls() {
+            return None;
+        }
         self.socket
     }
 
@@ -361,6 +394,15 @@ impl Idevice {
     /// # Errors
     /// Returns `IdeviceError` if serialization or transmission fails
     async fn send_plist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
+        if self.awaiting_network_tls()
+            && message
+                .as_dictionary()
+                .and_then(|d| d.get("Request"))
+                .and_then(plist::Value::as_string)
+                != Some("StartSession")
+        {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             debug!("Sending plist: {}", pretty_print_plist(&message));
 
@@ -388,6 +430,9 @@ impl Idevice {
     /// Returns `IdeviceError` if serialization or transmission fails
     #[allow(dead_code)]
     async fn send_bplist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             debug!("Sending plist: {}", pretty_print_plist(&message));
 
@@ -427,6 +472,9 @@ impl Idevice {
         &mut self,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<(), IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut curr_idx = 0;
             let mut curr_offset = 0;
@@ -508,6 +556,9 @@ impl Idevice {
         Fut: std::future::Future<Output = ()>,
         S: Clone,
     {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let message_parts = message.chunks(1024 * 64);
             let part_len = message_parts.len() - 1;
@@ -535,6 +586,9 @@ impl Idevice {
     /// # Errors
     /// Returns `IdeviceError` if reading fails or connection is closed prematurely
     pub async fn read_raw(&mut self, len: usize) -> Result<Vec<u8>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut buf = vec![0; len];
             socket.read_exact(&mut buf).await?;
@@ -555,6 +609,9 @@ impl Idevice {
     /// # Errors
     /// Returns `IdeviceError` if reading fails
     pub async fn read_any(&mut self, max_size: u32) -> Result<Vec<u8>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut buf = vec![0; max_size as usize];
             let len = socket.read(&mut buf).await?;
@@ -609,11 +666,18 @@ impl Idevice {
     }
 
     async fn read_plist_value(&mut self) -> Result<plist::Value, IdeviceError> {
+        let pending_tls = self.awaiting_network_tls();
         if let Some(socket) = &mut self.socket {
             debug!("Reading response size");
             let mut buf = [0u8; 4];
             socket.read_exact(&mut buf).await?;
             let len = u32::from_be_bytes(buf);
+            // The sole pre-authentication response is the small StartSession plist.
+            if pending_tls && len > 64 * 1024 {
+                return Err(IdeviceError::UnexpectedResponse(
+                    "oversized StartSession response".into(),
+                ));
+            }
             let mut buf = vec![0; len as usize];
             socket.read_exact(&mut buf).await?;
             let res: plist::Value = plist::from_bytes(&buf)?;
@@ -633,6 +697,9 @@ impl Idevice {
         buffer: &mut bytes::BytesMut,
         delimiter: &[u8],
     ) -> Result<Option<bytes::BytesMut>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut temp = [0u8; 1024];
 
@@ -684,15 +751,41 @@ impl Idevice {
             }
 
             ensure_default_crypto_provider();
-            let config = sni::create_client_config(pairing_file)?;
+            let config = sni::create_client_config(pairing_file).map_err(|err| {
+                if matches!(err, IdeviceError::DeviceIdentityVerification) {
+                    self.record_identity_failure();
+                }
+                err
+            })?;
             let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
 
             let socket = self.socket.take().unwrap();
             let socket = connector
                 .connect(ServerName::try_from("Device").unwrap(), socket)
-                .await?;
+                .await
+                .map_err(|err| {
+                    match err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<rustls::Error>())
+                    {
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::ApplicationVerificationFailure
+                            | rustls::CertificateError::BadSignature,
+                        )) => {
+                            self.record_identity_failure();
+                            IdeviceError::DeviceIdentityVerification
+                        }
+                        _ => {
+                            if let Some(session) = &self.network_session {
+                                session.defer_retry();
+                            }
+                            IdeviceError::Socket(err)
+                        }
+                    }
+                })?;
 
             self.socket = Some(Box::new(socket));
+            self.tls_active = true;
 
             Ok(())
         }
@@ -711,11 +804,41 @@ impl Idevice {
 
             connector.set_certificate(&pairing_file.host_certificate)?;
             connector.set_private_key(&pairing_file.host_private_key)?;
-            connector.set_verify(openssl::ssl::SslVerifyMode::empty());
+            let pinned_key = pairing_file
+                .device_certificate
+                .public_key()?
+                .public_key_to_der()?;
+            let key_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed = key_mismatch.clone();
+            connector.set_verify_callback(openssl::ssl::SslVerifyMode::PEER, move |_, ctx| {
+                if ctx.error_depth() != 0 {
+                    return true;
+                }
+                let matches = ctx
+                    .current_cert()
+                    .and_then(|cert| cert.public_key().ok())
+                    .and_then(|key| key.public_key_to_der().ok())
+                    .is_some_and(|key| key == pinned_key);
+                failed.store(!matches, std::sync::atomic::Ordering::Relaxed);
+                matches
+            });
             let socket = self.socket.take().unwrap();
             let mut ssl_stream = tokio_openssl::SslStream::new(connector, socket)?;
-            std::pin::Pin::new(&mut ssl_stream).connect().await?;
+            if let Err(err) = std::pin::Pin::new(&mut ssl_stream).connect().await {
+                let bad_signature = err.ssl_error().is_some_and(|e| {
+                    e.errors().iter().any(|e| e.reason() == Some("bad signature"))
+                });
+                if key_mismatch.load(std::sync::atomic::Ordering::Relaxed) || bad_signature {
+                    self.record_identity_failure();
+                    return Err(IdeviceError::DeviceIdentityVerification);
+                }
+                if let Some(session) = &self.network_session {
+                    session.defer_retry();
+                }
+                return Err(err.into());
+            }
             self.socket = Some(Box::new(ssl_stream));
+            self.tls_active = true;
 
             Ok(())
         }
@@ -768,6 +891,10 @@ impl HeartbeatError {
 #[non_exhaustive]
 pub enum IdeviceError {
     // 1: I/O and transport errors
+    #[error("paired device identity verification failed")]
+    DeviceIdentityVerification,
+    #[error("the network lockdown service did not negotiate TLS")]
+    UnencryptedNetworkService,
     #[error("device socket io failed")]
     Socket(#[from] io::Error),
     #[cfg(feature = "rustls")]
@@ -996,6 +1123,8 @@ impl IdeviceError {
     pub fn code(&self) -> i32 {
         match self {
             // 1: I/O and transport
+            IdeviceError::DeviceIdentityVerification => 112,
+            IdeviceError::UnencryptedNetworkService => 111,
             IdeviceError::Socket(_) => 1,
             #[cfg(feature = "rustls")]
             IdeviceError::PemParseFailed(_) => 2,

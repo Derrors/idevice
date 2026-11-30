@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use crate::{Idevice, IdeviceError, ReadWrite, pairing_file::PairingFile};
 
 #[cfg(feature = "usbmuxd")]
-use crate::usbmuxd::UsbmuxdAddr;
+use crate::usbmuxd::{Connection, UsbmuxdAddr};
 
 /// Trait for providers that can establish connections to iOS devices
 ///
@@ -108,7 +108,7 @@ impl IdeviceProvider for TcpProvider {
     }
 }
 
-/// USB-based device connection provider using usbmuxd
+/// Device connection provider using usbmuxd discovery and pairing records
 #[cfg(feature = "usbmuxd")]
 #[derive(Debug, Clone)]
 pub struct UsbmuxdProvider {
@@ -120,13 +120,16 @@ pub struct UsbmuxdProvider {
     pub udid: String,
     /// Device ID
     pub device_id: u32,
+    /// The route and scoped address from the usbmuxd device listing.
+    pub connection_type: Connection,
+    pub network_session: crate::network_session::NetworkSession,
     /// Connection label
     pub label: String,
 }
 
 #[cfg(feature = "usbmuxd")]
 impl IdeviceProvider for UsbmuxdProvider {
-    /// Connects to the device over USB via usbmuxd
+    /// Uses usbmuxd Connect on USB and the advertised TCP address on the network.
     ///
     /// # Arguments
     /// * `port` - The port number to connect to on the device
@@ -140,11 +143,26 @@ impl IdeviceProvider for UsbmuxdProvider {
         let addr = self.addr.clone();
         let tag = self.tag;
         let device_id = self.device_id;
+        let route = self.connection_type.clone();
+        let network_session = self.network_session.clone();
         let label = self.label.clone();
 
         Box::pin(async move {
-            let usbmuxd = addr.connect(tag).await?;
-            usbmuxd.connect_to_device(device_id, port, &label).await
+            match route {
+                Connection::Usb => {
+                    addr.connect(tag)
+                        .await?
+                        .connect_to_device(device_id, port, &label)
+                        .await
+                }
+                Connection::Network(mut address) => {
+                    address.set_port(port);
+                    let mut device = Idevice::new(network_session.connect(address).await?, label);
+                    device.require_network_tls(network_session);
+                    Ok(device)
+                }
+                Connection::Unknown(_) => Err(IdeviceError::DeviceNotFound),
+            }
         })
     }
 
