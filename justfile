@@ -97,8 +97,5 @@ release-status:
 release-validate tag="":
   python3 scripts/release.py validate --tag "{{tag}}"
 
-release-bump version="next":
-  python3 scripts/release.py bump {{version}}
-
-release version="next":
-  python3 scripts/release.py prepare {{version}}
+release tag="next":
+  python3 scripts/release.py tag {{tag}}

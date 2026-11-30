@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Release management helper for the Derrors/idevice fork.
 
-Uses only the Python standard library (compatible with Python 3.9+) so it can
-run both locally without Cargo installed and inside GitHub Actions runners.
+Strategy:
+- Keep Cargo.toml and Cargo.lock versions aligned with upstream (e.g. 0.1.68)
+  so syncing upstream never causes version-bump merge conflicts and consumers
+  can use either direct `git + tag` or `[patch.crates-io]`.
+- Distinguish fork releases purely via Git tags: v<upstream>-1, v<upstream>-2, ...
+  (or pre-releases like v<upstream>-1-rc.1).
+
+Uses only the Python standard library (compatible with Python 3.9+).
 """
 
 from __future__ import annotations
@@ -10,7 +16,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +33,6 @@ WORKSPACE_CRATES = (
     "idevice-ffi",
     "idevice-tools",
 )
-DEFAULT_SUFFIX = "derrors"
 
 SEMVER_RE = re.compile(
     r"^(?P<major>0|[1-9]\d*)\."
@@ -49,7 +53,7 @@ VERSION_LINE_RE = re.compile(r'^(\s*version\s*=\s*")([^"]+)(".*)$')
 
 
 class ReleaseError(RuntimeError):
-    """Raised when version validation or release preparation fails."""
+    """Raised when version validation or release tagging fails."""
 
 
 def normalize_version(raw: str) -> str:
@@ -59,14 +63,14 @@ def normalize_version(raw: str) -> str:
         version = version[1:]
     if not SEMVER_RE.match(version):
         raise ReleaseError(
-            f"Invalid SemVer version: {raw!r} (expected e.g. 0.1.68-derrors or 0.1.68-derrors.1)"
+            f"Invalid SemVer version: {raw!r} (expected e.g. v0.1.68-1 or v0.1.68-1-rc.1)"
         )
     return version
 
 
 def base_version(version: str) -> str:
     """Return X.Y.Z without prerelease or build metadata."""
-    match = SEMVER_RE.match(version)
+    match = SEMVER_RE.match(normalize_version(version))
     if not match:
         raise ReleaseError(f"Invalid SemVer version: {version!r}")
     return f"{match.group('major')}.{match.group('minor')}.{match.group('patch')}"
@@ -75,9 +79,9 @@ def base_version(version: str) -> str:
 def is_prerelease(version_or_tag: str) -> bool:
     """Determine whether a fork release tag should be marked as a GitHub pre-release.
 
-    Fork tags like v0.1.68-derrors and v0.1.68-derrors.1 are treated as normal
-    fork releases so /releases/latest stays usable. Only explicit pre-release
-    markers (alpha, beta, rc, pre, dev, nightly) mark a release as prerelease.
+    Fork tags like v0.1.68-1 and v0.1.68-2 are treated as regular fork releases
+    so /releases/latest stays usable. Only explicit pre-release markers
+    (alpha, beta, rc, pre, dev, nightly) mark a release as prerelease.
     """
     version = normalize_version(version_or_tag)
     match = SEMVER_RE.match(version)
@@ -104,41 +108,8 @@ def read_manifest_version(path: Path) -> str:
     raise ReleaseError(f"Could not find [package].version in {path}")
 
 
-def write_manifest_version(path: Path, new_version: str) -> bool:
-    """Update [package].version in a Cargo.toml file. Returns True if modified."""
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    in_package = False
-    updated = False
-    changed = False
-    out: list[str] = []
-
-    for line in lines:
-        section = SECTION_RE.match(line)
-        if section:
-            in_package = section.group(1).strip() == "package"
-            out.append(line)
-            continue
-        if in_package and not updated:
-            match = VERSION_LINE_RE.match(line.rstrip("\r\n"))
-            if match:
-                eol = line[len(line.rstrip("\r\n")) :]
-                if match.group(2) != new_version:
-                    changed = True
-                out.append(f"{match.group(1)}{new_version}{match.group(3)}{eol}")
-                updated = True
-                continue
-        out.append(line)
-
-    if not updated:
-        raise ReleaseError(f"Could not find [package].version in {path}")
-
-    if changed:
-        path.write_text("".join(out), encoding="utf-8")
-    return changed
-
-
 def _split_lockfile_blocks(text: str) -> tuple[str, list[str]]:
-    """Split Cargo.lock into preamble and [[package]] blocks preserving exact formatting."""
+    """Split Cargo.lock into preamble and [[package]] blocks."""
     marker = "[[package]]"
     first = text.find(marker)
     if first == -1:
@@ -182,71 +153,6 @@ def read_lockfile_versions(path: Path) -> dict[str, str]:
     return found
 
 
-def update_lockfile_versions_direct(path: Path, new_version: str) -> bool:
-    """Directly update local workspace crate versions in Cargo.lock."""
-    preamble, blocks = _split_lockfile_blocks(path.read_text(encoding="utf-8"))
-    targets = set(WORKSPACE_CRATES)
-    seen: set[str] = set()
-    changed = False
-    new_blocks: list[str] = []
-
-    for block in blocks:
-        name, _, has_source = _parse_lock_block(block)
-        if name in targets and not has_source:
-            seen.add(name)
-            lines = block.splitlines(keepends=True)
-            replaced = False
-            rebuilt: list[str] = []
-            for line in lines:
-                if not replaced:
-                    match = VERSION_LINE_RE.match(line.rstrip("\r\n"))
-                    if match:
-                        eol = line[len(line.rstrip("\r\n")) :]
-                        if match.group(2) != new_version:
-                            changed = True
-                        rebuilt.append(f"{match.group(1)}{new_version}{match.group(3)}{eol}")
-                        replaced = True
-                        continue
-                rebuilt.append(line)
-            if not replaced:
-                raise ReleaseError(f"Could not find version line for {name} in {path}")
-            new_blocks.append("".join(rebuilt))
-        else:
-            new_blocks.append(block)
-
-    missing = [crate for crate in WORKSPACE_CRATES if crate not in seen]
-    if missing:
-        raise ReleaseError(
-            f"Missing local workspace package(s) in {path}: {', '.join(missing)}"
-        )
-
-    if changed:
-        path.write_text(preamble + "".join(new_blocks), encoding="utf-8")
-    return changed
-
-
-def sync_lockfile(repo_root: Path, new_version: str) -> bool:
-    """Sync Cargo.lock workspace versions via Cargo if available, else edit directly."""
-    lock_path = repo_root / LOCKFILE
-    before = lock_path.read_text(encoding="utf-8")
-    if shutil.which("cargo"):
-        result = subprocess.run(
-            ["cargo", "update", "--workspace", "--offline"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            try:
-                lock_versions = read_lockfile_versions(lock_path)
-                if all(v == new_version for v in lock_versions.values()):
-                    return lock_path.read_text(encoding="utf-8") != before
-            except ReleaseError:
-                pass
-    return update_lockfile_versions_direct(lock_path, new_version)
-
-
 def run_git(repo_root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
@@ -264,36 +170,25 @@ def list_git_tags(repo_root: Path) -> list[str]:
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def compute_next_version(
-    current_version: str,
-    existing_tags: list[str],
-    suffix: str = DEFAULT_SUFFIX,
-) -> str:
-    """Compute the next fork version for the current upstream base version.
+def compute_next_tag(current_version: str, existing_tags: list[str]) -> str:
+    """Compute the next numeric fork tag for the current upstream base version.
 
-    Examples (with suffix='derrors'):
-      - base 0.1.68, no matching tags          -> 0.1.68-derrors
-      - base 0.1.68, tag v0.1.68-derrors       -> 0.1.68-derrors.1
-      - base 0.1.68, tag v0.1.68-derrors.2     -> 0.1.68-derrors.3
-      - base 0.1.69, no v0.1.69-derrors* tags  -> 0.1.69-derrors
+    Examples:
+      - Cargo.toml 0.1.68, no v0.1.68-<N> tags      -> v0.1.68-1
+      - Cargo.toml 0.1.68, tag v0.1.68-1            -> v0.1.68-2
+      - Cargo.toml 0.1.68, tags v0.1.68-1, -3       -> v0.1.68-4
+      - Cargo.toml 0.1.69, only v0.1.68-* tags      -> v0.1.69-1
     """
     base = base_version(current_version)
-    exact_tag = f"v{base}-{suffix}"
-    numbered_re = re.compile(rf"^v{re.escape(base)}-{re.escape(suffix)}\.(\d+)$")
+    numbered_re = re.compile(rf"^v{re.escape(base)}-(\d+)$")
 
-    max_rev: int | None = None
+    max_rev = 0
     for tag in existing_tags:
-        if tag == exact_tag:
-            max_rev = 0 if max_rev is None else max(max_rev, 0)
-        else:
-            match = numbered_re.match(tag)
-            if match:
-                rev = int(match.group(1))
-                max_rev = rev if max_rev is None else max(max_rev, rev)
+        match = numbered_re.match(tag)
+        if match:
+            max_rev = max(max_rev, int(match.group(1)))
 
-    if max_rev is None:
-        return f"{base}-{suffix}"
-    return f"{base}-{suffix}.{max_rev + 1}"
+    return f"v{base}-{max_rev + 1}"
 
 
 def validate_repo(
@@ -301,9 +196,9 @@ def validate_repo(
     tag: str | None = None,
     infer_tag: bool = False,
 ) -> tuple[str, str]:
-    """Validate manifest/lockfile version consistency and optional tag match.
+    """Validate manifest/lockfile consistency and optional fork tag base match.
 
-    Returns (tag, version).
+    Returns (resolved_tag, cargo_version).
     """
     manifest_versions = {
         rel: read_manifest_version(repo_root / rel) for rel in MANIFESTS
@@ -313,74 +208,39 @@ def validate_repo(
         details = ", ".join(f"{rel}={ver}" for rel, ver in manifest_versions.items())
         raise ReleaseError(f"Cargo.toml versions do not match: {details}")
 
-    version = normalize_version(next(iter(unique_versions)))
+    cargo_version = normalize_version(next(iter(unique_versions)))
+    cargo_base = base_version(cargo_version)
 
     lock_versions = read_lockfile_versions(repo_root / LOCKFILE)
     mismatched_lock = {
-        crate: ver for crate, ver in lock_versions.items() if ver != version
+        crate: ver for crate, ver in lock_versions.items() if ver != cargo_version
     }
     if mismatched_lock:
         details = ", ".join(f"{crate}={ver}" for crate, ver in mismatched_lock.items())
         raise ReleaseError(
-            f"Cargo.lock workspace versions do not match Cargo.toml ({version}): {details}"
+            f"Cargo.lock workspace versions do not match Cargo.toml ({cargo_version}): {details}"
         )
 
     resolved_tag = (tag or "").strip()
     if not resolved_tag:
         if infer_tag:
-            resolved_tag = f"v{version}"
+            resolved_tag = compute_next_tag(cargo_version, list_git_tags(repo_root))
         else:
-            return f"v{version}", version
+            return f"v{cargo_version}", cargo_version
 
     if not resolved_tag.startswith("v"):
         raise ReleaseError(f"Release tag must start with 'v', got: {resolved_tag!r}")
 
-    tag_version = normalize_version(resolved_tag)
-    if tag_version != version:
+    tag_semver = normalize_version(resolved_tag)
+    tag_base = base_version(tag_semver)
+    if tag_base != cargo_base:
         raise ReleaseError(
-            f"Release tag {resolved_tag!r} does not match Cargo.toml version {version!r} "
-            f"(expected tag 'v{version}')"
+            f"Release tag {resolved_tag!r} has base version {tag_base!r}, "
+            f"which does not match Cargo.toml base version {cargo_base!r} "
+            f"(expected e.g. v{cargo_base}-1)"
         )
 
-    return resolved_tag, version
-
-
-def bump_repo(
-    repo_root: Path,
-    target: str,
-    suffix: str = DEFAULT_SUFFIX,
-    dry_run: bool = False,
-) -> str:
-    """Bump all release Cargo.toml manifests and Cargo.lock to target (or 'next')."""
-    if target == "next":
-        current = read_manifest_version(repo_root / MANIFESTS[0])
-        new_version = compute_next_version(current, list_git_tags(repo_root), suffix=suffix)
-    else:
-        new_version = normalize_version(target)
-
-    if dry_run:
-        return new_version
-
-    for rel in MANIFESTS:
-        write_manifest_version(repo_root / rel, new_version)
-    sync_lockfile(repo_root, new_version)
-    validate_repo(repo_root, tag=f"v{new_version}")
-    return new_version
-
-
-def latest_matching_tag(repo_root: Path, pattern: str) -> str | None:
-    result = run_git(
-        repo_root,
-        "tag",
-        "--list",
-        pattern,
-        "--sort=-creatordate",
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
-    tags = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    return tags[0] if tags else None
+    return resolved_tag, cargo_version
 
 
 def latest_upstream_tag(repo_root: Path) -> str | None:
@@ -395,6 +255,18 @@ def latest_upstream_tag(repo_root: Path) -> str | None:
     return None
 
 
+def latest_fork_tag(repo_root: Path) -> str | None:
+    fork_re = re.compile(r"^v\d+\.\d+\.\d+-\d+")
+    result = run_git(repo_root, "tag", "--list", "v*-*", "--sort=-creatordate", check=False)
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        tag = line.strip()
+        if fork_re.match(tag):
+            return tag
+    return None
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     manifest_versions = {
@@ -402,7 +274,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     }
     lock_versions = read_lockfile_versions(repo_root / LOCKFILE)
 
-    print("Manifests:")
+    print("Manifests (kept aligned with upstream):")
     for rel, ver in manifest_versions.items():
         print(f"  {rel}: {ver}")
     print("Cargo.lock:")
@@ -410,11 +282,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  {crate}: {ver}")
 
     try:
-        _, version = validate_repo(repo_root)
-        print(f"Consistency: OK ({version})")
+        _, cargo_version = validate_repo(repo_root)
+        print(f"Consistency: OK ({cargo_version})")
     except ReleaseError as exc:
         print(f"Consistency: ERROR ({exc})")
-        version = manifest_versions[MANIFESTS[0]]
+        cargo_version = manifest_versions[MANIFESTS[0]]
 
     branch = run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
     dirty = bool(run_git(repo_root, "status", "--porcelain", check=False).stdout.strip())
@@ -427,11 +299,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("Latest upstream tag: (none fetched)")
 
-    fork_tag = latest_matching_tag(repo_root, f"v*-{args.suffix}*")
+    fork_tag = latest_fork_tag(repo_root)
     print(f"Latest fork tag: {fork_tag or '(none)'}")
 
-    next_ver = compute_next_version(version, list_git_tags(repo_root), suffix=args.suffix)
-    print(f"Suggested next version: {next_ver} (tag: v{next_ver})")
+    next_tag = compute_next_tag(cargo_version, list_git_tags(repo_root))
+    print(f"Suggested next tag: {next_tag}")
     return 0
 
 
@@ -443,7 +315,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         if ref.startswith("refs/tags/"):
             tag_arg = os.environ.get("GITHUB_REF_NAME") or ref[len("refs/tags/") :]
 
-    resolved_tag, version = validate_repo(
+    resolved_tag, cargo_version = validate_repo(
         repo_root,
         tag=tag_arg,
         infer_tag=args.infer_tag,
@@ -459,30 +331,17 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.github_output:
         with Path(args.github_output).open("a", encoding="utf-8") as fh:
             fh.write(f"tag={resolved_tag}\n")
-            fh.write(f"version={version}\n")
+            fh.write(f"version={cargo_version}\n")
             fh.write(f"prerelease={'true' if prerelease else 'false'}\n")
 
     print(
-        f"Validated release: tag={resolved_tag} version={version} "
+        f"Validated release: tag={resolved_tag} cargo_version={cargo_version} "
         f"prerelease={'true' if prerelease else 'false'}"
     )
     return 0
 
 
-def cmd_bump(args: argparse.Namespace) -> int:
-    repo_root = Path(args.repo_root).resolve()
-    new_version = bump_repo(
-        repo_root,
-        args.version,
-        suffix=args.suffix,
-        dry_run=args.dry_run,
-    )
-    prefix = "[dry-run] Would bump" if args.dry_run else "Bumped"
-    print(f"{prefix} workspace version to {new_version} (tag: v{new_version})")
-    return 0
-
-
-def cmd_prepare(args: argparse.Namespace) -> int:
+def cmd_tag(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
 
     if not args.allow_dirty and not args.dry_run:
@@ -492,71 +351,50 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "Working tree has uncommitted changes. Commit/stash them first or pass --allow-dirty."
             )
 
-    current = read_manifest_version(repo_root / MANIFESTS[0])
+    _, cargo_version = validate_repo(repo_root)
     existing_tags = list_git_tags(repo_root)
-    new_version = (
-        compute_next_version(current, existing_tags, suffix=args.suffix)
-        if args.version == "next"
-        else normalize_version(args.version)
-    )
-    tag = f"v{new_version}"
+    if args.tag == "next":
+        target_tag = compute_next_tag(cargo_version, existing_tags)
+    else:
+        raw = args.tag.strip()
+        target_tag = raw if raw.startswith("v") else f"v{raw}"
 
-    if not args.no_tag and tag in existing_tags:
-        raise ReleaseError(f"Git tag {tag!r} already exists locally")
+    # Ensure the chosen tag matches the current Cargo.toml base version.
+    validate_repo(repo_root, tag=target_tag)
 
-    if not args.no_tag and not args.dry_run:
+    if target_tag in existing_tags:
+        raise ReleaseError(f"Git tag {target_tag!r} already exists locally")
+
+    if not args.dry_run:
         remote_check = run_git(
             repo_root,
             "ls-remote",
             "--tags",
             args.remote,
-            f"refs/tags/{tag}",
+            f"refs/tags/{target_tag}",
             check=False,
         )
         if remote_check.returncode == 0 and remote_check.stdout.strip():
-            raise ReleaseError(f"Git tag {tag!r} already exists on remote {args.remote!r}")
+            raise ReleaseError(
+                f"Git tag {target_tag!r} already exists on remote {args.remote!r}"
+            )
 
     if args.dry_run:
-        print(f"[dry-run] Current version: {current}")
-        print(f"[dry-run] Target version:  {new_version}")
-        print(f"[dry-run] Target tag:      {tag}")
-        print(f"[dry-run] Pre-release:     {'true' if is_prerelease(tag) else 'false'}")
+        print(f"[dry-run] Cargo version: {cargo_version}")
+        print(f"[dry-run] Target tag:    {target_tag}")
+        print(f"[dry-run] Pre-release:   {'true' if is_prerelease(target_tag) else 'false'}")
         return 0
 
-    bump_repo(repo_root, new_version, suffix=args.suffix, dry_run=False)
-
-    changed_files = run_git(
-        repo_root,
-        "status",
-        "--porcelain",
-        "--",
-        *MANIFESTS,
-        LOCKFILE,
-    ).stdout.strip()
-    if changed_files:
-        run_git(repo_root, "add", *MANIFESTS, LOCKFILE)
-        run_git(repo_root, "commit", "-m", f"chore: bump version to {new_version}")
-        print(f"Committed version bump: {new_version}")
-    else:
-        print(f"Files already at version {new_version}; skipping version bump commit.")
-
-    if not args.no_tag:
-        tag_message = args.message or f"Release {tag}"
-        run_git(repo_root, "tag", "-a", tag, "-m", tag_message)
-        print(f"Created annotated tag: {tag}")
-
-    branch = run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    tag_message = args.message or f"Release {target_tag}"
+    run_git(repo_root, "tag", "-a", target_tag, "-m", tag_message)
+    print(f"Created annotated tag: {target_tag} (Cargo.toml stays at {cargo_version})")
 
     if args.push:
-        run_git(repo_root, "push", args.remote, branch)
-        if not args.no_tag:
-            run_git(repo_root, "push", args.remote, f"refs/tags/{tag}")
-        print(f"Pushed {branch}" + (f" and {tag}" if not args.no_tag else "") + f" to {args.remote}.")
+        run_git(repo_root, "push", args.remote, f"refs/tags/{target_tag}")
+        print(f"Pushed {target_tag} to {args.remote}.")
     else:
-        print("\nNext steps (push ONLY this single tag, avoid `git push --tags`):")
-        print(f"  git push {args.remote} {branch}")
-        if not args.no_tag:
-            print(f"  git push {args.remote} refs/tags/{tag}")
+        print("\nNext step (push ONLY this single tag, avoid `git push --tags`):")
+        print(f"  git push {args.remote} refs/tags/{target_tag}")
     return 0
 
 
@@ -626,7 +464,7 @@ def cmd_notes(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage fork version bumps, validation, and release tags."
+        description="Validate versions and cut fork release tags (v<upstream>-<N>) without modifying Cargo.toml."
     )
     parser.add_argument(
         "--repo-root",
@@ -635,12 +473,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="Show current versions, tags, and suggested next version.")
-    p_status.add_argument("--suffix", default=DEFAULT_SUFFIX, help="Fork version suffix (default: derrors).")
+    p_status = sub.add_parser("status", help="Show Cargo versions, tags, and suggested next fork tag.")
     p_status.set_defaults(func=cmd_status)
 
     p_validate = sub.add_parser("validate", help="Validate Cargo.toml, Cargo.lock, and optional tag.")
-    p_validate.add_argument("--tag", default="", help="Expected git tag (e.g. v0.1.68-derrors).")
+    p_validate.add_argument("--tag", default="", help="Expected git tag (e.g. v0.1.68-1).")
     p_validate.add_argument(
         "--from-env",
         action="store_true",
@@ -649,7 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument(
         "--infer-tag",
         action="store_true",
-        help="If --tag is empty, infer v<Cargo.toml version>.",
+        help="If --tag is empty, infer the next v<base>-<N> tag from existing git tags.",
     )
     p_validate.add_argument(
         "--prerelease-mode",
@@ -664,35 +501,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_validate.set_defaults(func=cmd_validate)
 
-    p_bump = sub.add_parser("bump", help="Update Cargo.toml manifests and Cargo.lock.")
-    p_bump.add_argument(
-        "version",
-        nargs="?",
-        default="next",
-        help="Target version (e.g. 0.1.68-derrors, v0.1.68-derrors.1) or 'next'.",
-    )
-    p_bump.add_argument("--suffix", default=DEFAULT_SUFFIX, help="Fork version suffix (default: derrors).")
-    p_bump.add_argument("--dry-run", action="store_true", help="Print target version without modifying files.")
-    p_bump.set_defaults(func=cmd_bump)
-
-    p_prepare = sub.add_parser(
-        "prepare",
-        help="Bump version, commit changes, and create an annotated git tag.",
-    )
-    p_prepare.add_argument(
-        "version",
-        nargs="?",
-        default="next",
-        help="Target version (e.g. 0.1.68-derrors, v0.1.68-derrors.1) or 'next'.",
-    )
-    p_prepare.add_argument("--suffix", default=DEFAULT_SUFFIX, help="Fork version suffix (default: derrors).")
-    p_prepare.add_argument("-m", "--message", default="", help="Annotated tag message (included in Release notes).")
-    p_prepare.add_argument("--no-tag", action="store_true", help="Commit bump only, do not create git tag.")
-    p_prepare.add_argument("--push", action="store_true", help="Push branch and single release tag to remote.")
-    p_prepare.add_argument("--remote", default="origin", help="Git remote to check/push against (default: origin).")
-    p_prepare.add_argument("--allow-dirty", action="store_true", help="Allow running with uncommitted changes.")
-    p_prepare.add_argument("--dry-run", action="store_true", help="Show planned version/tag without changing anything.")
-    p_prepare.set_defaults(func=cmd_prepare)
+    for cmd_name in ("tag", "prepare"):
+        p_tag = sub.add_parser(
+            cmd_name,
+            help="Create an annotated fork release tag (v<upstream>-<N>) without modifying Cargo.toml.",
+        )
+        p_tag.add_argument(
+            "tag",
+            nargs="?",
+            default="next",
+            help="Target tag (e.g. v0.1.68-1, v0.1.68-1-rc.1) or 'next'.",
+        )
+        p_tag.add_argument("-m", "--message", default="", help="Annotated tag message (included in Release notes).")
+        p_tag.add_argument("--push", action="store_true", help="Push ONLY the created tag to remote.")
+        p_tag.add_argument("--remote", default="origin", help="Git remote to check/push against (default: origin).")
+        p_tag.add_argument("--allow-dirty", action="store_true", help="Allow running with uncommitted changes.")
+        p_tag.add_argument("--dry-run", action="store_true", help="Show planned tag without creating it.")
+        p_tag.set_defaults(func=cmd_tag)
 
     p_notes = sub.add_parser("notes", help="Generate release notes header for GitHub Release.")
     p_notes.add_argument("--tag", required=True, help="Release tag name.")

@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (leave empty to infer v<Cargo.toml version>, e.g. v0.1.68-derrors)"
+        description: "Release tag (leave empty to infer next v<upstream>-<N>, e.g. v0.1.68-1)"
         required: false
         default: ""
       prerelease:
@@ -49,6 +49,8 @@ jobs:
       draft: ${{ steps.meta.outputs.draft }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - id: meta
         name: Validate Cargo.toml, Cargo.lock, and tag
