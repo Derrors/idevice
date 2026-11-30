@@ -608,6 +608,14 @@ def cmd_notes(args: argparse.Namespace) -> int:
     if meta_lines:
         sections.append("### Release Info\n\n" + "\n".join(meta_lines))
 
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "Derrors/idevice")
+    sections.append(
+        "### Cargo Dependency\n\n"
+        "```toml\n"
+        f'idevice = {{ git = "https://github.com/{repo_slug}", tag = "{tag}", default-features = false, features = ["ring", ...] }}\n'
+        "```"
+    )
+
     content = "\n\n".join(sections) + ("\n" if sections else "")
     if args.output:
         Path(args.output).write_text(content, encoding="utf-8")

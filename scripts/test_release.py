@@ -67,14 +67,14 @@ class ReleaseHelperTests(unittest.TestCase):
             tag, version = release.validate_repo(tmp)
             self.assertEqual(tag, f"v{version}")
 
-            # Bump directly (without running cargo against partial copy)
-            target = "0.1.68-derrors"
+            # Bump directly (without running cargo against partial copy) to a version guaranteed to differ
+            target = "9.9.9-derrors.1"
             for rel in release.MANIFESTS:
                 release.write_manifest_version(tmp / rel, target)
             release.update_lockfile_versions_direct(tmp / release.LOCKFILE, target)
 
-            tag2, version2 = release.validate_repo(tmp, tag="v0.1.68-derrors")
-            self.assertEqual((tag2, version2), ("v0.1.68-derrors", "0.1.68-derrors"))
+            tag2, version2 = release.validate_repo(tmp, tag=f"v{target}")
+            self.assertEqual((tag2, version2), (f"v{target}", target))
 
             # Verify Cargo.lock only changed the 3 workspace crate versions
             orig_lines = (repo_root / release.LOCKFILE).read_text(encoding="utf-8").splitlines()
@@ -87,16 +87,25 @@ class ReleaseHelperTests(unittest.TestCase):
             ]
             self.assertEqual(len(diffs), 3)
             for _, _, new_line in diffs:
-                self.assertEqual(new_line, 'version = "0.1.68-derrors"')
+                self.assertEqual(new_line, f'version = "{target}"')
 
             # Mismatched tag must fail
             with self.assertRaises(release.ReleaseError):
-                release.validate_repo(tmp, tag="v0.1.68-derrors.1")
+                release.validate_repo(tmp, tag="v9.9.9-derrors.2")
 
             # Mismatched manifest must fail
-            release.write_manifest_version(tmp / "tools/Cargo.toml", "0.1.68-derrors.1")
+            release.write_manifest_version(tmp / "tools/Cargo.toml", "9.9.9-derrors.2")
             with self.assertRaises(release.ReleaseError):
                 release.validate_repo(tmp)
+
+    def test_notes_includes_cargo_snippet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "notes.md"
+            rc = release.main(["notes", "--tag", "v0.1.68-derrors", "--output", str(out)])
+            self.assertEqual(rc, 0)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn('tag = "v0.1.68-derrors"', text)
+            self.assertIn("### Cargo Dependency", text)
 
 
 if __name__ == "__main__":
