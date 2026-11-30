@@ -4,7 +4,7 @@
 //! connections to iOS devices over USB and network and pairing files
 
 use std::{
-    net::{AddrParseError, IpAddr, SocketAddr},
+    net::{AddrParseError, SocketAddr},
     pin::Pin,
     str::FromStr,
 };
@@ -36,7 +36,7 @@ pub enum Connection {
     /// Connected via USB
     Usb,
     /// Connected via network with specific IP address
-    Network(IpAddr),
+    Network(SocketAddr),
     /// Unknown connection type with description
     Unknown(String),
 }
@@ -209,7 +209,13 @@ impl UsbmuxdConnection {
         let devs = res
             .device_list
             .into_iter()
-            .flat_map(|x| x.into_usbmuxd_dev())
+            .filter_map(|x| match x.into_usbmuxd_dev() {
+                Ok(dev) => Some(dev),
+                Err(err) => {
+                    warn!("Skipping malformed usbmuxd device entry: {err}");
+                    None
+                }
+            })
             .collect::<Vec<UsbmuxdDevice>>();
 
         Ok(devs)
@@ -499,6 +505,8 @@ impl UsbmuxdDevice {
             tag: self.device_id,
             udid: self.udid.clone(),
             device_id: self.device_id,
+            connection_type: self.connection_type.clone(),
+            network_session: Default::default(),
             label,
         }
     }

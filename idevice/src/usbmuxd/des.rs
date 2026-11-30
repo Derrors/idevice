@@ -1,9 +1,9 @@
 // Jackson Coxson
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use serde::Deserialize;
-use tracing::{debug, warn};
+use tracing::debug;
 
 #[cfg(not(windows))]
 use libc::{AF_INET, AF_INET6};
@@ -38,6 +38,8 @@ pub struct DevicePropertiesResponse {
     pub connection_type: String,
     #[serde(rename = "NetworkAddress")]
     pub network_address: Option<plist::Data>,
+    #[serde(rename = "InterfaceIndex")]
+    pub interface_index: Option<u32>,
     #[serde(rename = "SerialNumber")]
     pub serial_number: String,
 }
@@ -54,90 +56,14 @@ impl TryFrom<DeviceListResponse> for UsbmuxdDevice {
     fn try_from(dev: DeviceListResponse) -> Result<Self, Self::Error> {
         let connection_type = match dev.properties.connection_type.as_str() {
             "Network" => {
-                if let Some(addr) = dev.properties.network_address {
-                    let addr = &Into::<Vec<u8>>::into(addr);
-                    if addr.len() < 8 {
-                        warn!("Device address bytes len < 8");
-                        return Err(IdeviceError::UnexpectedResponse(
-                            "network address too short, expected at least 8 bytes".into(),
-                        ));
-                    }
-
-                    // macOS sets the first byte as the len, which are:
-                    //  0x10 -> IPv4
-                    //  0x1C -> IPv6
-                    //
-                    // either way, IPv4 is always 16 bytes and IPv6 is always 28 bytes
-                    match addr.as_slice() {
-                        // it's an IPv4 address, but the len is short
-                        [family, ..] | [0x10, family, ..]
-                            if *family == AF_INET as u8 && addr.len() < 0x10 =>
-                        {
-                            warn!("IPv4 address is less than 16 bytes");
-                            return Err(IdeviceError::UnexpectedResponse(
-                                "IPv4 network address too short, expected 16 bytes".into(),
-                            ));
-                        }
-
-                        [family, ..] | [0x10, family, ..] if *family == AF_INET as u8 => {
-                            // IPv4
-                            Connection::Network(IpAddr::V4(Ipv4Addr::new(
-                                addr[4], addr[5], addr[6], addr[7],
-                            )))
-                        }
-
-                        [family, ..] | [0x1C, family, ..]
-                            if *family == AF_INET6 as u8 && addr.len() < 28 =>
-                        {
-                            warn!("IPv6 address is less than 28 bytes");
-                            return Err(IdeviceError::UnexpectedResponse(
-                                "IPv6 network address too short, expected 28 bytes".into(),
-                            ));
-                        }
-
-                        [family, ..] | [0x1C, family, ..] if *family == AF_INET6 as u8 => {
-                            // IPv6
-                            Connection::Network(IpAddr::V6(Ipv6Addr::new(
-                                u16::from_be_bytes([addr[8], addr[9]]),
-                                u16::from_be_bytes([addr[10], addr[11]]),
-                                u16::from_be_bytes([addr[12], addr[13]]),
-                                u16::from_be_bytes([addr[14], addr[15]]),
-                                u16::from_be_bytes([addr[16], addr[17]]),
-                                u16::from_be_bytes([addr[18], addr[19]]),
-                                u16::from_be_bytes([addr[20], addr[21]]),
-                                u16::from_be_bytes([addr[22], addr[23]]),
-                            )))
-                        }
-
-                        // starts with IPv6 len, but it's not IPv6
-                        [0x1C, addr_family, ..] if *addr_family != AF_INET6 as u8 => {
-                            warn!(
-                                "Expected IPv6 family ({:02X}) but got {:02X} for length 0x1C",
-                                AF_INET6, addr_family
-                            );
-                            Connection::Unknown(format!("Network {:02X}", addr_family))
-                        }
-
-                        // starts with IPv4 len, but it's not IPv4
-                        [0x10, addr_family, ..] if *addr_family != AF_INET as u8 => {
-                            warn!(
-                                "Expected IPv4 family ({:02X}) but got {:02X} for length 0x10",
-                                AF_INET, addr_family
-                            );
-                            Connection::Unknown(format!("Network {:02X}", addr_family))
-                        }
-
-                        _ => {
-                            warn!("Unknown IP address protocol: {:02X}", addr[0]);
-                            Connection::Unknown(format!("Network {:02X}", addr[0]))
-                        }
-                    }
-                } else {
-                    warn!("Device is network attached, but has no network info");
-                    return Err(IdeviceError::UnexpectedResponse(
-                        "network device missing NetworkAddress field".into(),
-                    ));
-                }
+                let bytes: Vec<u8> = dev
+                    .properties
+                    .network_address
+                    .ok_or_else(|| {
+                        IdeviceError::UnexpectedResponse("missing NetworkAddress".into())
+                    })?
+                    .into();
+                Connection::Network(network_address(&bytes, dev.properties.interface_index)?)
             }
             "USB" => Connection::Usb,
             _ => Connection::Unknown(dev.properties.connection_type),
@@ -148,5 +74,115 @@ impl TryFrom<DeviceListResponse> for UsbmuxdDevice {
             udid: dev.properties.serial_number,
             device_id: dev.device_id,
         })
+    }
+}
+
+/// Darwin and other BSDs encode sa_len followed by sa_family. Linux and Windows
+/// encode a native 16-bit sa_family instead. The advertised port isn't a service port.
+fn network_address(bytes: &[u8], interface: Option<u32>) -> Result<SocketAddr, IdeviceError> {
+    let malformed = || IdeviceError::UnexpectedResponse("invalid usbmuxd NetworkAddress".into());
+    let header: [u8; 2] = bytes.get(..2).ok_or_else(malformed)?.try_into().unwrap();
+    let (is_v6, darwin_le_scope) = match header {
+        [16, 2] => (false, true),
+        [28, 30] => (true, true),
+        [16, family] if i32::from(family) == AF_INET => (false, false),
+        [28, family] if i32::from(family) == AF_INET6 => (true, false),
+        _ if i32::from(u16::from_ne_bytes(header)) == AF_INET => (false, false),
+        _ if i32::from(u16::from_ne_bytes(header)) == AF_INET6 => (true, false),
+        _ => return Err(malformed()),
+    };
+    let addr = if is_v6 {
+        let data = bytes.get(..28).ok_or_else(malformed)?;
+        let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..24]).unwrap());
+        let scope_bytes: [u8; 4] = data[24..28].try_into().unwrap();
+        let raw_scope = if darwin_le_scope {
+            u32::from_le_bytes(scope_bytes)
+        } else {
+            u32::from_ne_bytes(scope_bytes)
+        };
+        let scope = if raw_scope == 0 && ip.is_unicast_link_local() {
+            interface.unwrap_or(0)
+        } else {
+            raw_scope
+        };
+        if ip.is_unicast_link_local() && scope == 0 {
+            return Err(malformed());
+        }
+        SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, scope))
+    } else {
+        let data = bytes.get(..16).ok_or_else(malformed)?;
+        SocketAddr::from((Ipv4Addr::new(data[4], data[5], data[6], data[7]), 0))
+    };
+    Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sockaddr_v6(header: [u8; 2], ip: Ipv6Addr, scope_bytes: [u8; 4]) -> [u8; 28] {
+        let mut buf = [0u8; 28];
+        buf[0..2].copy_from_slice(&header);
+        buf[8..24].copy_from_slice(&ip.octets());
+        buf[24..28].copy_from_slice(&scope_bytes);
+        buf
+    }
+
+    #[test]
+    fn link_local_ipv6_uses_interface_fallback_when_scope_zero() {
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        let bytes = sockaddr_v6([28, 30], ip, 0u32.to_le_bytes());
+        assert_eq!(
+            network_address(&bytes, Some(14)).unwrap(),
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 14))
+        );
+        assert!(network_address(&bytes, None).is_err());
+    }
+
+    #[test]
+    fn global_and_ula_ipv6_do_not_inherit_interface_index_scope() {
+        for addr_str in ["2001:db8::1", "fd12:3456:789a::1"] {
+            let ip: Ipv6Addr = addr_str.parse().unwrap();
+            let bytes = sockaddr_v6([28, 30], ip, 0u32.to_le_bytes());
+            assert_eq!(
+                network_address(&bytes, Some(14)).unwrap(),
+                SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_bsd_and_native_sockaddr_in6_headers() {
+        let ip: Ipv6Addr = "fe80::42".parse().unwrap();
+        let bsd_bytes = sockaddr_v6([28, AF_INET6 as u8], ip, 7u32.to_ne_bytes());
+        assert_eq!(
+            network_address(&bsd_bytes, None).unwrap(),
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 7))
+        );
+
+        let native_bytes = sockaddr_v6((AF_INET6 as u16).to_ne_bytes(), ip, 9u32.to_ne_bytes());
+        assert_eq!(
+            network_address(&native_bytes, None).unwrap(),
+            SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 9))
+        );
+    }
+
+    #[test]
+    fn parses_ipv4_darwin_and_native_headers() {
+        let mut darwin = [0u8; 16];
+        darwin[0..2].copy_from_slice(&[16, 2]);
+        darwin[4..8].copy_from_slice(&[192, 168, 1, 20]);
+        assert_eq!(
+            network_address(&darwin, Some(5)).unwrap(),
+            SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 0))
+        );
+
+        let mut native = [0u8; 16];
+        native[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        native[4..8].copy_from_slice(&[10, 0, 0, 5]);
+        assert_eq!(
+            network_address(&native, None).unwrap(),
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 0))
+        );
     }
 }

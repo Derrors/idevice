@@ -22,7 +22,7 @@ impl IdeviceService for RemotePairingLockdownService {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn ReadWrite>> {
-        self.idevice.socket.as_mut()
+        self.idevice.socket_mut()
     }
 }
 
@@ -37,13 +37,10 @@ impl RemotePairingLockdownService {
     /// `sending_host` is the name this computer identifies itself by, the same
     /// value the wireless flow uses.
     pub fn into_client(
-        self,
+        mut self,
         sending_host: &str,
     ) -> Result<RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>, IdeviceError> {
-        let socket = self
-            .idevice
-            .get_socket()
-            .ok_or(IdeviceError::NoEstablishedConnection)?;
+        let socket = self.idevice.take_socket()?;
         Ok(RemotePairingClient::new(
             RpPairingSocket::new(socket),
             sending_host,

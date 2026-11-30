@@ -27,7 +27,7 @@ impl IdeviceService for ScreenshotService {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn crate::ReadWrite>> {
-        self.idevice.socket.as_mut()
+        self.idevice.socket_mut()
     }
 }
 
@@ -73,25 +73,22 @@ impl ScreenshotService {
 
     /// Receives any DL* message and returns (message_tag, full_array_value)
     pub async fn receive_dl_message(&mut self) -> Result<(String, plist::Value), IdeviceError> {
-        if let Some(socket) = &mut self.idevice.socket {
-            let mut buf = [0u8; 4];
-            socket.read_exact(&mut buf).await?;
-            let len = u32::from_be_bytes(buf);
-            let mut body = vec![0; len as usize];
-            socket.read_exact(&mut body).await?;
-            let value: plist::Value = plist::from_bytes(&body)?;
-            if let plist::Value::Array(arr) = &value
-                && let Some(plist::Value::String(tag)) = arr.first()
-            {
-                return Ok((tag.clone(), value));
-            }
-            warn!("Invalid DL message format");
-            Err(IdeviceError::UnexpectedResponse(
-                "invalid DL message format, expected array with string tag".into(),
-            ))
-        } else {
-            Err(IdeviceError::NoEstablishedConnection)
+        let socket = self.idevice.require_socket_mut()?;
+        let mut buf = [0u8; 4];
+        socket.read_exact(&mut buf).await?;
+        let len = u32::from_be_bytes(buf);
+        let mut body = vec![0; len as usize];
+        socket.read_exact(&mut body).await?;
+        let value: plist::Value = plist::from_bytes(&body)?;
+        if let plist::Value::Array(arr) = &value
+            && let Some(plist::Value::String(tag)) = arr.first()
+        {
+            return Ok((tag.clone(), value));
         }
+        warn!("Invalid DL message format");
+        Err(IdeviceError::UnexpectedResponse(
+            "invalid DL message format, expected array with string tag".into(),
+        ))
     }
 
     pub async fn take_screenshot(&mut self) -> Result<Vec<u8>, IdeviceError> {

@@ -1,82 +1,323 @@
-// Jackson Coxson
-// https://gist.github.com/doroved/2c92ddd5e33f257f901c763b728d1b61
-//
-// Why:
-// https://github.com/rustls/rustls/issues/578
-// We aren't in control of the certs served.
-// Assuming that there's no use for unchecked certs is naive.
+//! Lockdown certificates identify a paired device by its public key. They do not
+//! have a DNS name, may use X.509 v1–v3, and may be reissued with the same key.
+use std::sync::Arc;
 
 use rustls::{
-    ClientConfig, DigitallySignedStruct,
-    client::{
-        WebPkiServerVerifier,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerMisbehaved, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key},
+    pki_types::{
+        CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
+        pem::PemObject,
     },
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
-use std::sync::Arc;
 
 use crate::{IdeviceError, pairing_file::PairingFile};
 
-#[derive(Debug)]
-pub struct NoServerNameVerification {
-    inner: Arc<WebPkiServerVerifier>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedSpki {
+    /// Full DER-encoded SubjectPublicKeyInfo TLV for exact public key comparison.
+    spki_der: Vec<u8>,
+    /// Inner DER value bytes of SubjectPublicKeyInfo.algorithm (without outer SEQUENCE tag/len).
+    algorithm_id_value: Vec<u8>,
+    /// Public key BIT STRING contents with the leading 0x00 unused-bits octet stripped.
+    public_key_bytes: Vec<u8>,
 }
 
-impl NoServerNameVerification {
-    pub fn new(inner: Arc<WebPkiServerVerifier>) -> Self {
-        Self { inner }
+struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// Parses a single strict DER TLV.
+fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, ()> {
+    if input.len() < 2 {
+        return Err(());
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (header_len, len) = if len_byte < 0x80 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+            return Err(());
+        }
+        // DER requires minimal-length encoding (no leading zero byte, length >= 128).
+        if input[2] == 0 {
+            return Err(());
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 0x80 {
+            return Err(());
+        }
+        (2 + num_octets, len)
+    };
+    let end = header_len.checked_add(len).ok_or(())?;
+    if input.len() < end {
+        return Err(());
+    }
+    Ok(DerTlv {
+        tag,
+        full: &input[..end],
+        value: &input[header_len..end],
+        rest: &input[end..],
+    })
+}
+
+/// Extracts SubjectPublicKeyInfo from a DER-encoded X.509 v1, v2, or v3 certificate.
+///
+/// Unlike `rustls::server::ParsedCertificate` (webpki), this accepts X.509 v1/v2
+/// certificates commonly found in Apple pairing records while still strictly
+/// validating DER framing and the certificate structure up to SPKI.
+fn extract_spki(cert_der: &[u8]) -> Result<ExtractedSpki, ()> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return Err(());
+    }
+
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return Err(());
+    }
+    let sig_alg = read_der_tlv(tbs.rest)?;
+    if sig_alg.tag != 0x30 {
+        return Err(());
+    }
+    let sig_val = read_der_tlv(sig_alg.rest)?;
+    if sig_val.tag != 0x03 || sig_val.value.is_empty() || !sig_val.rest.is_empty() {
+        return Err(());
+    }
+
+    let mut cur = tbs.value;
+    // Optional explicit [0] version (DEFAULT v1). Accept v1 (0), v2 (1), v3 (2).
+    if cur.first() == Some(&0xa0) {
+        let ver_wrapper = read_der_tlv(cur)?;
+        let ver = read_der_tlv(ver_wrapper.value)?;
+        if ver.tag != 0x02 || !ver.rest.is_empty() || ver.value.len() != 1 || ver.value[0] > 2 {
+            return Err(());
+        }
+        cur = ver_wrapper.rest;
+    }
+
+    // serialNumber (INTEGER)
+    let serial = read_der_tlv(cur)?;
+    if serial.tag != 0x02 {
+        return Err(());
+    }
+    cur = serial.rest;
+
+    // signature (AlgorithmIdentifier SEQUENCE)
+    let signature = read_der_tlv(cur)?;
+    if signature.tag != 0x30 {
+        return Err(());
+    }
+    cur = signature.rest;
+
+    // issuer (Name SEQUENCE)
+    let issuer = read_der_tlv(cur)?;
+    if issuer.tag != 0x30 {
+        return Err(());
+    }
+    cur = issuer.rest;
+
+    // validity (Validity SEQUENCE)
+    let validity = read_der_tlv(cur)?;
+    if validity.tag != 0x30 {
+        return Err(());
+    }
+    cur = validity.rest;
+
+    // subject (Name SEQUENCE)
+    let subject = read_der_tlv(cur)?;
+    if subject.tag != 0x30 {
+        return Err(());
+    }
+    cur = subject.rest;
+
+    // subjectPublicKeyInfo (SEQUENCE)
+    let spki = read_der_tlv(cur)?;
+    if spki.tag != 0x30 {
+        return Err(());
+    }
+
+    let alg = read_der_tlv(spki.value)?;
+    if alg.tag != 0x30 {
+        return Err(());
+    }
+    let key = read_der_tlv(alg.rest)?;
+    if key.tag != 0x03 || !key.rest.is_empty() || key.value.len() < 2 || key.value[0] != 0x00 {
+        return Err(());
+    }
+
+    Ok(ExtractedSpki {
+        spki_der: spki.full.to_vec(),
+        algorithm_id_value: alg.value.to_vec(),
+        public_key_bytes: key.value[1..].to_vec(),
+    })
+}
+
+#[derive(Debug)]
+struct PairedDeviceVerifier {
+    device_key: ExtractedSpki,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl PairedDeviceVerifier {
+    fn verify_cert_spki(&self, cert: &CertificateDer<'_>) -> Result<ExtractedSpki, Error> {
+        let spki = extract_spki(cert.as_ref()).map_err(|_| {
+            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+        })?;
+        if spki.spki_der != self.device_key.spki_der {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(spki)
     }
 }
 
-impl ServerCertVerifier for NoServerNameVerification {
+impl ServerCertVerifier for PairedDeviceVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp: &[u8],
         _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
+    ) -> Result<ServerCertVerified, Error> {
+        self.verify_cert_spki(end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let possible_algs = self
+            .algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == dss.scheme)
+            .map(|(_, algs)| *algs)
+            .ok_or(Error::PeerMisbehaved(
+                PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+            ))?;
+
+        let spki = self.verify_cert_spki(cert)?;
+
+        for alg in possible_algs {
+            if alg.public_key_alg_id().as_ref() != spki.algorithm_id_value.as_slice() {
+                continue;
+            }
+            if alg
+                .verify_signature(&spki.public_key_bytes, message, dss.signature())
+                .is_ok()
+            {
+                return Ok(HandshakeSignatureValid::assertion());
+            }
+        }
+
+        Err(CertificateError::BadSignature.into())
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let spki = self.verify_cert_spki(cert)?;
+        let spki_der = SubjectPublicKeyInfoDer::from(spki.spki_der.as_slice());
+        verify_tls13_signature_with_raw_key(message, &spki_der, dss, &self.algorithms)
     }
 
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
 
-pub fn create_client_config(pairing_file: &PairingFile) -> Result<ClientConfig, IdeviceError> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.add(pairing_file.root_certificate.clone())?;
-    let private_key = PrivateKeyDer::from_pem_slice(&pairing_file.host_private_key)?;
+pub fn create_client_config(pairing: &PairingFile) -> Result<ClientConfig, IdeviceError> {
+    let device_key = extract_spki(pairing.device_certificate.as_ref())
+        .map_err(|_| IdeviceError::DeviceIdentityVerification)?;
+    let builder = ClientConfig::builder();
+    let algorithms = builder.crypto_provider().signature_verification_algorithms;
+    let private_key = PrivateKeyDer::from_pem_slice(&pairing.host_private_key)?;
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PairedDeviceVerifier {
+            device_key,
+            algorithms,
+        }))
+        .with_client_auth_cert(vec![pairing.host_certificate.clone()], private_key)?)
+}
 
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(root_store.clone())
-        .with_client_auth_cert(vec![pairing_file.host_certificate.clone()], private_key)
-        .unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
-    let verifier = Arc::new(NoServerNameVerification::new(inner));
-    config.dangerous().set_certificate_verifier(verifier);
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if value.len() < 0x80 {
+            out.push(value.len() as u8);
+        } else if value.len() <= 0xff {
+            out.push(0x81);
+            out.push(value.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((value.len() >> 8) as u8);
+            out.push((value.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(value);
+        out
+    }
 
-    Ok(config)
+    fn synthetic_cert(version_tag: Option<u8>, spki: &[u8]) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if let Some(v) = version_tag {
+            let ver = der_tlv(0x02, &[v]);
+            tbs.extend_from_slice(&der_tlv(0xa0, &ver));
+        }
+        tbs.extend_from_slice(&der_tlv(0x02, &[0x01])); // serial
+        tbs.extend_from_slice(&der_tlv(0x30, &[0x06, 0x01, 0x01])); // sig alg
+        tbs.extend_from_slice(&der_tlv(0x30, &[])); // issuer
+        tbs.extend_from_slice(&der_tlv(0x30, &[])); // validity
+        tbs.extend_from_slice(&der_tlv(0x30, &[])); // subject
+        tbs.extend_from_slice(spki);
+
+        let mut cert = Vec::new();
+        cert.extend_from_slice(&der_tlv(0x30, &tbs));
+        cert.extend_from_slice(&der_tlv(0x30, &[0x06, 0x01, 0x01]));
+        cert.extend_from_slice(&der_tlv(0x03, &[0x00, 0xaa]));
+        der_tlv(0x30, &cert)
+    }
+
+    #[test]
+    fn extracts_spki_from_v1_v2_and_v3_certs() {
+        let alg = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        let key = der_tlv(0x03, &[0x00, 1, 2, 3, 4]);
+        let mut spki_body = Vec::new();
+        spki_body.extend_from_slice(&alg);
+        spki_body.extend_from_slice(&key);
+        let spki = der_tlv(0x30, &spki_body);
+
+        for version in [None, Some(0), Some(1), Some(2)] {
+            let cert = synthetic_cert(version, &spki);
+            let parsed = extract_spki(&cert).expect("valid v1-v3 cert");
+            assert_eq!(parsed.spki_der, spki);
+            assert_eq!(parsed.algorithm_id_value, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+            assert_eq!(parsed.public_key_bytes, &[1, 2, 3, 4]);
+        }
+
+        assert!(extract_spki(&synthetic_cert(Some(3), &spki)).is_err());
+        let mut with_trailing = synthetic_cert(None, &spki);
+        with_trailing.push(0x00);
+        assert!(extract_spki(&with_trailing).is_err());
+        assert!(extract_spki(&[]).is_err());
+    }
 }

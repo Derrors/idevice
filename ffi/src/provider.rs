@@ -64,6 +64,7 @@ pub unsafe extern "C" fn idevice_tcp_provider_new(
         addr,
         scope_id,
         pairing_file: pairing_file.0,
+        network_session: Default::default(),
         label,
     };
 
@@ -144,6 +145,9 @@ pub unsafe extern "C" fn usbmuxd_provider_new(
         udid,
         device_id,
         label,
+        // This constructor is given a mux device ID. Preserve its usbmuxd route.
+        connection_type: idevice::usbmuxd::Connection::Usb,
+        network_session: Default::default(),
     };
 
     let boxed = Box::new(IdeviceProviderHandle(Box::new(p)));

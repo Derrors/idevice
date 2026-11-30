@@ -85,9 +85,7 @@ impl crate::IdeviceService for remote_server::RemoteServerClient<Box<dyn ReadWri
                     }
 
                     // Convert to transport and build client
-                    let socket = idevice
-                        .get_socket()
-                        .ok_or(IdeviceError::NoEstablishedConnection)?;
+                    let socket = idevice.take_socket()?;
 
                     lockdown.shutdown().await?;
 
@@ -104,11 +102,9 @@ impl crate::IdeviceService for remote_server::RemoteServerClient<Box<dyn ReadWri
     }
 
     #[allow(async_fn_in_trait)]
-    async fn from_stream(idevice: Idevice) -> Result<Self, IdeviceError> {
+    async fn from_stream(mut idevice: Idevice) -> Result<Self, IdeviceError> {
         // Not used in our overridden connect path, but implemented for completeness
-        let socket = idevice
-            .get_socket()
-            .ok_or(IdeviceError::NoEstablishedConnection)?;
+        let socket = idevice.take_socket()?;
         Ok(remote_server::RemoteServerClient::new(socket))
     }
 

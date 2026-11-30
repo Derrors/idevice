@@ -22,7 +22,7 @@ impl IdeviceService for SyslogRelayClient {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn crate::ReadWrite>> {
-        self.idevice.socket.as_mut()
+        self.idevice.socket_mut()
     }
 }
 

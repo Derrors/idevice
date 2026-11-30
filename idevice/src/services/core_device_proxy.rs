@@ -44,12 +44,29 @@ impl IdeviceService for CoreDeviceProxy {
 
 impl CoreDeviceProxy {
     /// Constructs a new `CoreDeviceProxy` by performing a CDTunnel handshake.
-    pub async fn new(mut idevice: Idevice) -> Result<Self, IdeviceError> {
-        let socket = idevice
-            .socket
-            .take()
-            .ok_or(IdeviceError::NoEstablishedConnection)?;
-        let tunnel = CdTunnel::handshake(socket).await?;
+    pub async fn new(idevice: Idevice) -> Result<Self, IdeviceError> {
+        let mtu = if idevice.network_session.is_some() {
+            1280
+        } else {
+            crate::tunnel::DEFAULT_MTU
+        };
+        Self::with_mtu(idevice, mtu).await
+    }
+
+    #[cfg(feature = "tunnel_mtu_probe")]
+    pub async fn connect_with_device_mtu(
+        provider: &dyn crate::provider::IdeviceProvider,
+    ) -> Result<Self, IdeviceError> {
+        Self::with_mtu(
+            crate::connect_service_socket(provider, Self::service_name()).await?,
+            crate::tunnel::DEFAULT_MTU,
+        )
+        .await
+    }
+
+    async fn with_mtu(mut idevice: Idevice, mtu: u16) -> Result<Self, IdeviceError> {
+        let socket = idevice.take_socket()?;
+        let tunnel = CdTunnel::handshake_with_mtu(socket, mtu).await?;
         Ok(Self { tunnel })
     }
 

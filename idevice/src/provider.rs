@@ -10,13 +10,10 @@ use std::net::IpAddr;
 #[cfg(feature = "tcp")]
 use std::net::{SocketAddr, SocketAddrV6};
 
-#[cfg(feature = "tcp")]
-use tokio::net::TcpStream;
-
 use crate::{Idevice, IdeviceError, ReadWrite, pairing_file::PairingFile};
 
 #[cfg(feature = "usbmuxd")]
-use crate::usbmuxd::UsbmuxdAddr;
+use crate::usbmuxd::{Connection, UsbmuxdAddr};
 
 /// Trait for providers that can establish connections to iOS devices
 ///
@@ -45,6 +42,12 @@ pub trait IdeviceProvider: Unpin + Send + Sync + std::fmt::Debug {
     fn get_pairing_file(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>>;
+
+    /// Returns `true` when connections from this provider traverse an off-tunnel
+    /// network and must negotiate paired TLS before application I/O.
+    fn requires_network_tls(&self) -> bool {
+        false
+    }
 }
 
 pub trait RsdProvider: Unpin + Send + Sync + std::fmt::Debug {
@@ -56,7 +59,7 @@ pub trait RsdProvider: Unpin + Send + Sync + std::fmt::Debug {
 
 /// TCP-based device connection provider
 #[cfg(feature = "tcp")]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TcpProvider {
     /// IP address of the device
     pub addr: std::net::IpAddr,
@@ -64,8 +67,29 @@ pub struct TcpProvider {
     pub scope_id: Option<u32>,
     /// Pairing file for secure communication
     pub pairing_file: PairingFile,
+    /// Shared lifecycle and identity state for connections on this attachment.
+    pub network_session: crate::network_session::NetworkSession,
     /// Label identifying this connection
     pub label: String,
+}
+
+#[cfg(feature = "tcp")]
+impl TcpProvider {
+    /// Creates a new TCP provider with a fresh [`crate::network_session::NetworkSession`].
+    pub fn new(
+        addr: std::net::IpAddr,
+        scope_id: Option<u32>,
+        pairing_file: PairingFile,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            addr,
+            scope_id,
+            pairing_file,
+            network_session: Default::default(),
+            label: label.into(),
+        }
+    }
 }
 
 #[cfg(feature = "tcp")]
@@ -84,13 +108,15 @@ impl IdeviceProvider for TcpProvider {
         let addr = self.addr;
         let label = self.label.clone();
         let scope_id = self.scope_id.unwrap_or(0);
+        let network_session = self.network_session.clone();
         Box::pin(async move {
             let socket_addr = match addr {
                 IpAddr::V4(_) => SocketAddr::new(addr, port),
                 IpAddr::V6(ipv6) => SocketAddr::V6(SocketAddrV6::new(ipv6, port, 0, scope_id)),
             };
-            let stream = TcpStream::connect(socket_addr).await?;
-            Ok(Idevice::new(Box::new(stream), label))
+            let mut device = Idevice::new(network_session.connect(socket_addr).await?, label);
+            device.require_network_tls(network_session);
+            Ok(device)
         })
     }
 
@@ -106,9 +132,13 @@ impl IdeviceProvider for TcpProvider {
         let pairing_file = self.pairing_file.clone();
         Box::pin(async move { Ok(pairing_file) })
     }
+
+    fn requires_network_tls(&self) -> bool {
+        true
+    }
 }
 
-/// USB-based device connection provider using usbmuxd
+/// Device connection provider using usbmuxd discovery and pairing records
 #[cfg(feature = "usbmuxd")]
 #[derive(Debug, Clone)]
 pub struct UsbmuxdProvider {
@@ -120,13 +150,16 @@ pub struct UsbmuxdProvider {
     pub udid: String,
     /// Device ID
     pub device_id: u32,
+    /// The route and scoped address from the usbmuxd device listing.
+    pub connection_type: Connection,
+    pub network_session: crate::network_session::NetworkSession,
     /// Connection label
     pub label: String,
 }
 
 #[cfg(feature = "usbmuxd")]
 impl IdeviceProvider for UsbmuxdProvider {
-    /// Connects to the device over USB via usbmuxd
+    /// Uses usbmuxd Connect on USB and the advertised TCP address on the network.
     ///
     /// # Arguments
     /// * `port` - The port number to connect to on the device
@@ -140,11 +173,26 @@ impl IdeviceProvider for UsbmuxdProvider {
         let addr = self.addr.clone();
         let tag = self.tag;
         let device_id = self.device_id;
+        let route = self.connection_type.clone();
+        let network_session = self.network_session.clone();
         let label = self.label.clone();
 
         Box::pin(async move {
-            let usbmuxd = addr.connect(tag).await?;
-            usbmuxd.connect_to_device(device_id, port, &label).await
+            match route {
+                Connection::Usb => {
+                    addr.connect(tag)
+                        .await?
+                        .connect_to_device(device_id, port, &label)
+                        .await
+                }
+                Connection::Network(mut address) => {
+                    address.set_port(port);
+                    let mut device = Idevice::new(network_session.connect(address).await?, label);
+                    device.require_network_tls(network_session);
+                    Ok(device)
+                }
+                Connection::Unknown(_) => Err(IdeviceError::DeviceNotFound),
+            }
         })
     }
 
@@ -165,6 +213,10 @@ impl IdeviceProvider for UsbmuxdProvider {
             let mut usbmuxd = addr.connect(tag).await?;
             usbmuxd.get_pair_record(&udid).await
         })
+    }
+
+    fn requires_network_tls(&self) -> bool {
+        matches!(self.connection_type, Connection::Network(_))
     }
 }
 
