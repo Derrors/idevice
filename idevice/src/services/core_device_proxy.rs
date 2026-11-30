@@ -58,17 +58,14 @@ impl CoreDeviceProxy {
         provider: &dyn crate::provider::IdeviceProvider,
     ) -> Result<Self, IdeviceError> {
         Self::with_mtu(
-            Self::connect_service_socket(provider).await?,
+            crate::connect_service_socket(provider, Self::service_name()).await?,
             crate::tunnel::DEFAULT_MTU,
         )
         .await
     }
 
     async fn with_mtu(mut idevice: Idevice, mtu: u16) -> Result<Self, IdeviceError> {
-        let socket = idevice
-            .socket
-            .take()
-            .ok_or(IdeviceError::NoEstablishedConnection)?;
+        let socket = idevice.take_socket()?;
         let tunnel = CdTunnel::handshake_with_mtu(socket, mtu).await?;
         Ok(Self { tunnel })
     }

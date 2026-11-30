@@ -2,10 +2,12 @@
 use std::{
     net::{Shutdown, TcpStream},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(any(feature = "usbmuxd", feature = "tcp"))]
 use crate::IdeviceError;
+use crate::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Status {
@@ -15,6 +17,7 @@ enum Status {
     IdentityFailed,
 }
 
+#[cfg(any(feature = "usbmuxd", feature = "tcp"))]
 impl Status {
     fn check(self) -> Result<(), IdeviceError> {
         match self {
@@ -28,10 +31,12 @@ impl Status {
 #[derive(Debug, Default)]
 struct State {
     status: Status,
+    authenticated: bool,
     retry_after: Option<Instant>,
     sockets: Vec<Weak<TcpStream>>,
 }
 
+#[cfg(any(feature = "usbmuxd", feature = "tcp"))]
 impl State {
     fn check(&self) -> Result<(), IdeviceError> {
         self.status.check()?;
@@ -57,10 +62,31 @@ impl NetworkSession {
         self.close(Status::Disconnected);
     }
 
+    /// Record that at least one connection on this attachment completed paired
+    /// TLS authentication.
+    pub(crate) fn mark_authenticated(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.authenticated = true;
+        state.retry_after = None;
+    }
+
     /// A pre-TLS refusal has no authenticated identity. Rate-limit new dials of
-    /// this attachment without closing its authenticated sibling connections.
+    /// an unauthenticated attachment without locking out an already-authenticated
+    /// session due to a transient error on an ephemeral service port.
     pub(crate) fn defer_retry(&self) {
-        self.0.lock().unwrap().retry_after = Some(Instant::now() + Duration::from_secs(30));
+        let mut state = self.0.lock().unwrap();
+        if !state.authenticated {
+            state.retry_after = Some(Instant::now() + Duration::from_secs(30));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_retry_deferred(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .retry_after
+            .is_some_and(|next| Instant::now() < next)
     }
 
     pub(crate) fn reject_identity(&self) {
@@ -77,7 +103,7 @@ impl NetworkSession {
         }
     }
 
-    #[cfg(feature = "usbmuxd")]
+    #[cfg(any(feature = "usbmuxd", feature = "tcp"))]
     pub(crate) async fn connect(
         &self,
         address: std::net::SocketAddr,
@@ -101,7 +127,7 @@ impl NetworkSession {
     }
 }
 
-#[cfg(feature = "usbmuxd")]
+#[cfg(any(feature = "usbmuxd", feature = "tcp"))]
 mod io {
     use std::{
         io,
@@ -138,6 +164,18 @@ mod io {
             Pin::new(&mut self.stream).poll_write(cx, buf)
         }
 
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.stream.is_write_vectored()
+        }
+
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.stream).poll_flush(cx)
         }
@@ -145,5 +183,30 @@ mod io {
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.stream).poll_shutdown(cx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defer_retry_only_applies_before_authentication() {
+        let session = NetworkSession::default();
+        assert!(!session.is_retry_deferred());
+
+        session.defer_retry();
+        assert!(session.is_retry_deferred());
+
+        session.mark_authenticated();
+        assert!(!session.is_retry_deferred());
+
+        // Once authenticated, transient defer_retry calls must not freeze the session.
+        session.defer_retry();
+        assert!(!session.is_retry_deferred());
+
+        // Identity failure still revokes an authenticated session immediately.
+        session.reject_identity();
+        assert!(session.identity_failed());
     }
 }

@@ -33,7 +33,7 @@ impl IdeviceService for CrashReportCopyMobileClient {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn crate::ReadWrite>> {
-        self.afc_client.idevice.socket.as_mut()
+        self.afc_client.idevice.socket_mut()
     }
 }
 
@@ -155,7 +155,7 @@ pub async fn flush_reports(
     );
 
     lockdown.shutdown().await?;
-    if let Some(socket) = idevice.socket.as_mut() {
+    if let Some(socket) = idevice.socket_mut() {
         socket.shutdown().await?;
     }
 

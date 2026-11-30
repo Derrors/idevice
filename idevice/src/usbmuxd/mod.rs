@@ -209,7 +209,13 @@ impl UsbmuxdConnection {
         let devs = res
             .device_list
             .into_iter()
-            .flat_map(|x| x.into_usbmuxd_dev())
+            .filter_map(|x| match x.into_usbmuxd_dev() {
+                Ok(dev) => Some(dev),
+                Err(err) => {
+                    warn!("Skipping malformed usbmuxd device entry: {err}");
+                    None
+                }
+            })
             .collect::<Vec<UsbmuxdDevice>>();
 
         Ok(devs)

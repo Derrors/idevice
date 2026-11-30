@@ -500,7 +500,7 @@ impl IdeviceService for MobileBackup2Client {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn crate::ReadWrite>> {
-        self.idevice.socket.as_mut()
+        self.idevice.socket_mut()
     }
 }
 
@@ -710,30 +710,27 @@ impl MobileBackup2Client {
 
     /// Receives any DL* message and returns (message_tag, full_array_value)
     pub async fn receive_dl_message(&mut self) -> Result<(String, plist::Value), IdeviceError> {
-        if let Some(socket) = &mut self.idevice.socket {
-            let mut buf = [0u8; 4];
-            if let Err(e) = socket.read_exact(&mut buf).await {
-                debug!("Failed to read DL message length: {e}");
-                return Err(e.into());
-            }
-            let len = u32::from_be_bytes(buf);
-            debug!("Reading DL message body: {len} bytes");
-            let mut body = vec![0; len as usize];
-            socket.read_exact(&mut body).await?;
-            let value: plist::Value = plist::from_bytes(&body)?;
-            if let plist::Value::Array(arr) = &value
-                && let Some(plist::Value::String(tag)) = arr.first()
-            {
-                debug!("Received DL message: {tag}");
-                return Ok((tag.clone(), value));
-            }
-            warn!("Invalid DL message format");
-            Err(IdeviceError::UnexpectedResponse(
-                "invalid DL message format: expected array with string tag".into(),
-            ))
-        } else {
-            Err(IdeviceError::NoEstablishedConnection)
+        let socket = self.idevice.require_socket_mut()?;
+        let mut buf = [0u8; 4];
+        if let Err(e) = socket.read_exact(&mut buf).await {
+            debug!("Failed to read DL message length: {e}");
+            return Err(e.into());
         }
+        let len = u32::from_be_bytes(buf);
+        debug!("Reading DL message body: {len} bytes");
+        let mut body = vec![0; len as usize];
+        socket.read_exact(&mut body).await?;
+        let value: plist::Value = plist::from_bytes(&body)?;
+        if let plist::Value::Array(arr) = &value
+            && let Some(plist::Value::String(tag)) = arr.first()
+        {
+            debug!("Received DL message: {tag}");
+            return Ok((tag.clone(), value));
+        }
+        warn!("Invalid DL message format");
+        Err(IdeviceError::UnexpectedResponse(
+            "invalid DL message format: expected array with string tag".into(),
+        ))
     }
 
     /// Performs version exchange with the device
@@ -832,49 +829,45 @@ impl MobileBackup2Client {
         expected_message: &str,
     ) -> Result<Dictionary, IdeviceError> {
         // Read raw bytes and parse as plist::Value to handle array format
-        if let Some(socket) = &mut self.idevice.socket {
-            debug!("Reading response size");
-            let mut buf = [0u8; 4];
-            socket.read_exact(&mut buf).await?;
-            let len = u32::from_be_bytes(buf);
-            let mut buf = vec![0; len as usize];
-            socket.read_exact(&mut buf).await?;
-            let response_value: plist::Value = plist::from_bytes(&buf)?;
+        let socket = self.idevice.require_socket_mut()?;
+        debug!("Reading response size");
+        let mut buf = [0u8; 4];
+        socket.read_exact(&mut buf).await?;
+        let len = u32::from_be_bytes(buf);
+        let mut buf = vec![0; len as usize];
+        socket.read_exact(&mut buf).await?;
+        let response_value: plist::Value = plist::from_bytes(&buf)?;
 
-            // Parse DLMessageProcessMessage format
-            if let plist::Value::Array(array) = response_value
-                && array.len() >= 2
-                && let Some(plist::Value::String(dl_message)) = array.first()
-                && let Some(plist::Value::Dictionary(dict)) = array.get(1)
-                && dl_message == "DLMessageProcessMessage"
-            {
-                // Check MessageName if expected
-                if !expected_message.is_empty() {
-                    if let Some(message_name) = dict.get("MessageName").and_then(|v| v.as_string())
-                    {
-                        if message_name != expected_message {
-                            warn!("Expected message '{expected_message}', got '{message_name}'");
-                            return Err(IdeviceError::UnexpectedResponse(
-                                "device link MessageName does not match expected".into(),
-                            ));
-                        }
-                    } else {
-                        warn!("No MessageName in response");
+        // Parse DLMessageProcessMessage format
+        if let plist::Value::Array(array) = response_value
+            && array.len() >= 2
+            && let Some(plist::Value::String(dl_message)) = array.first()
+            && let Some(plist::Value::Dictionary(dict)) = array.get(1)
+            && dl_message == "DLMessageProcessMessage"
+        {
+            // Check MessageName if expected
+            if !expected_message.is_empty() {
+                if let Some(message_name) = dict.get("MessageName").and_then(|v| v.as_string()) {
+                    if message_name != expected_message {
+                        warn!("Expected message '{expected_message}', got '{message_name}'");
                         return Err(IdeviceError::UnexpectedResponse(
-                            "missing MessageName in DLMessageProcessMessage".into(),
+                            "device link MessageName does not match expected".into(),
                         ));
                     }
+                } else {
+                    warn!("No MessageName in response");
+                    return Err(IdeviceError::UnexpectedResponse(
+                        "missing MessageName in DLMessageProcessMessage".into(),
+                    ));
                 }
-                return Ok(dict.clone());
             }
-
-            warn!("Invalid device link message format");
-            Err(IdeviceError::UnexpectedResponse(
-                "invalid device link message format".into(),
-            ))
-        } else {
-            Err(IdeviceError::NoEstablishedConnection)
+            return Ok(dict.clone());
         }
+
+        warn!("Invalid device link message format");
+        Err(IdeviceError::UnexpectedResponse(
+            "invalid device link message format".into(),
+        ))
     }
 
     /// Sends a backup message to the device

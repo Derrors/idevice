@@ -61,7 +61,23 @@ impl IdeviceService for LockdownClient {
     }
 
     fn get_socket(&mut self) -> Option<&mut Box<dyn crate::ReadWrite>> {
-        self.idevice.socket.as_mut()
+        self.idevice.socket_mut()
+    }
+}
+
+/// Returns whether a pre-TLS `StartSession` failure looks like an endpoint
+/// refusal rather than a normal lockdown device-state error (e.g. locked screen).
+fn should_defer_network_start_session_retry(err: &IdeviceError) -> bool {
+    match err {
+        IdeviceError::DeviceLocked
+        | IdeviceError::InvalidHostID
+        | IdeviceError::GetProhibited
+        | IdeviceError::SessionInactive => false,
+        #[cfg(feature = "pair")]
+        IdeviceError::PasswordProtected
+        | IdeviceError::PairingDialogResponsePending
+        | IdeviceError::UserDeniedPairing => false,
+        _ => true,
     }
 }
 
@@ -274,33 +290,40 @@ impl LockdownClient {
             "SystemBUID": pairing_file.system_buid.clone()
 
         });
-        self.idevice.send_plist(request).await?;
-
-        let response = self.idevice.read_plist().await.and_then(|response| {
-            match response.get("EnableSessionSSL").and_then(plist::Value::as_boolean) {
-                Some(true) => Ok(response),
-                Some(false) => Err(IdeviceError::UnexpectedResponse(
-                    "EnableSessionSSL is false in StartSession response".into(),
-                )),
-                None => Err(IdeviceError::UnexpectedResponse(
-                    "missing EnableSessionSSL in StartSession response".into(),
-                )),
-            }
-        });
-        let response = response.inspect_err(|_| {
+        let response = match self.idevice.send_plist(request).await {
+            Ok(()) => self.idevice.read_plist().await.and_then(|response| {
+                match response
+                    .get("EnableSessionSSL")
+                    .and_then(plist::Value::as_boolean)
+                {
+                    Some(true) => Ok(response),
+                    Some(false) => Err(IdeviceError::UnexpectedResponse(
+                        "EnableSessionSSL is false in StartSession response".into(),
+                    )),
+                    None => Err(IdeviceError::UnexpectedResponse(
+                        "missing EnableSessionSSL in StartSession response".into(),
+                    )),
+                }
+            }),
+            Err(err) => Err(err),
+        };
+        let response = response.inspect_err(|err| {
             if let Some(session) = &self.idevice.network_session {
-                session.defer_retry();
                 self.idevice.socket.take();
+                if should_defer_network_start_session_retry(err) {
+                    session.defer_retry();
+                }
             }
         })?;
 
-        // Capture the SessionID so we can later formally StopSession (see `stop_session`).
-        self.session_id = response
+        let session_id = response
             .get("SessionID")
             .and_then(|v| v.as_string())
             .map(String::from);
 
         self.idevice.start_session(pairing_file, legacy).await?;
+        // Capture the SessionID only after TLS peer authentication succeeds.
+        self.session_id = session_id;
         Ok(legacy)
     }
 

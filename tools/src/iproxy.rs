@@ -202,7 +202,9 @@ async fn connect_to_device(
                 None => Err("Unable to get device socket".into()),
             }
         }
-        Connection::Unknown(ref desc) => Err(format!("Unsupported connection type: {}", desc).into()),
+        Connection::Unknown(ref desc) => {
+            Err(format!("Unsupported connection type: {}", desc).into())
+        }
     }
 }
 

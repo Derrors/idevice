@@ -729,6 +729,10 @@ impl<'a> WdaClient<'a> {
         }
         request.push_str("\r\n");
 
+        if self.provider.requires_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
+
         let mut idevice = self.provider.connect(self.ports.http).await?;
         timeout(self.timeout, async {
             idevice.send_raw(request.as_bytes()).await?;

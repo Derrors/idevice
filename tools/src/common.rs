@@ -56,7 +56,9 @@ pub async fn get_provider(
 
         Box::new(TcpProvider {
             addr: host,
+            scope_id: None,
             pairing_file,
+            network_session: Default::default(),
             label: "ideviceinfo-jkcoxson".to_string(),
         })
     } else {

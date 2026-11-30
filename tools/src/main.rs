@@ -453,6 +453,7 @@ async fn get_provider(
             addr: host,
             scope_id,
             pairing_file,
+            network_session: Default::default(),
             label: label.to_string(),
         })
     } else {

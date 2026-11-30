@@ -66,7 +66,7 @@ impl TcpPortForward {
                         label, client_addr, provider_label, device_port
                     );
 
-                    let device = match provider.connect(device_port).await {
+                    let mut device = match provider.connect(device_port).await {
                         Ok(device) => device,
                         Err(error) => {
                             warn!(
@@ -77,12 +77,12 @@ impl TcpPortForward {
                         }
                     };
 
-                    let mut device_socket = match device.get_socket() {
-                        Some(socket) => socket,
-                        None => {
+                    let mut device_socket = match device.take_socket() {
+                        Ok(socket) => socket,
+                        Err(error) => {
                             warn!(
-                                "[{}] failed to extract device socket for port {}",
-                                label, device_port
+                                "[{}] failed to extract device socket for port {}: {}",
+                                label, device_port, error
                             );
                             return;
                         }
@@ -141,6 +141,9 @@ impl WdaBridge {
         provider: Arc<dyn IdeviceProvider>,
         device_ports: WdaPorts,
     ) -> Result<Self, IdeviceError> {
+        if provider.requires_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         let udid = provider
             .get_pairing_file()
             .await

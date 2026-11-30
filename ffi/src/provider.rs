@@ -64,6 +64,7 @@ pub unsafe extern "C" fn idevice_tcp_provider_new(
         addr,
         scope_id,
         pairing_file: pairing_file.0,
+        network_session: Default::default(),
         label,
     };
 
