@@ -1,0 +1,362 @@
+name: Release
+
+# Push a version tag (e.g. v0.1.68-derrors or v0.1.68-derrors.1) or trigger manually
+# via workflow_dispatch to build cross-platform CLI archives, Apple XCFramework,
+# SHA256SUMS.txt, and publish a GitHub Release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to infer v<Cargo.toml version>, e.g. v0.1.68-derrors)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "true"
+          - "false"
+      draft:
+        description: "Create GitHub Release as draft"
+        type: boolean
+        default: false
+      skip_xcframework:
+        description: "Skip Apple XCFramework build (faster CLI-only release)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      build_xcframework: ${{ steps.meta.outputs.build_xcframework }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: meta
+        name: Validate Cargo.toml, Cargo.lock, and tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
+          INPUT_DRAFT: ${{ inputs.draft == true }}
+          INPUT_SKIP_XCFRAMEWORK: ${{ inputs.skip_xcframework == true }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            python3 scripts/release.py validate \
+              --tag "${INPUT_TAG}" \
+              --infer-tag \
+              --prerelease-mode "${INPUT_PRERELEASE}" \
+              --github-output "${GITHUB_OUTPUT}"
+            echo "draft=${INPUT_DRAFT}" >> "${GITHUB_OUTPUT}"
+            if [ "${INPUT_SKIP_XCFRAMEWORK}" = "true" ]; then
+              echo "build_xcframework=false" >> "${GITHUB_OUTPUT}"
+            else
+              echo "build_xcframework=true" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            python3 scripts/release.py validate \
+              --from-env \
+              --prerelease-mode auto \
+              --github-output "${GITHUB_OUTPUT}"
+            echo "draft=false" >> "${GITHUB_OUTPUT}"
+            echo "build_xcframework=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: [validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: "true"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            build-essential \
+            cmake \
+            file \
+            pkg-config
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+
+      - name: Build Rust tools
+        working-directory: tools
+        run: cargo build --release --locked
+
+      - name: Stage and verify Rust tools
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find target/release -maxdepth 1 -type f -executable ! -name '*.so' -print0 | while IFS= read -r -d '' f; do
+            if file "$f" | grep -Eq "ELF .* executable"; then
+              cp "$f" dist/
+            fi
+          done
+          ls -la dist
+          actual="$(./dist/idevice-tools --version)"
+          echo "idevice-tools --version => ${actual}"
+          test "${actual}" = "${EXPECTED_VERSION}"
+
+      - name: Upload Rust tools
+        uses: actions/upload-artifact@v7
+        with:
+          name: idevice-tools-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS & Apple XCFramework
+    needs: [validate]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: "true"
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Install Apple XCFramework toolchain
+        if: needs.validate.outputs.build_xcframework == 'true'
+        run: |
+          rustup target add \
+            aarch64-apple-ios \
+            x86_64-apple-ios \
+            aarch64-apple-ios-sim \
+            aarch64-apple-ios-macabi \
+            x86_64-apple-ios-macabi
+
+      - name: Install just
+        if: needs.validate.outputs.build_xcframework == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Cache bindgen-cli
+        if: needs.validate.outputs.build_xcframework == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: macos-bindgen-cli-v1
+
+      - name: Install bindgen-cli
+        if: needs.validate.outputs.build_xcframework == 'true'
+        run: |
+          if ! command -v bindgen >/dev/null 2>&1; then
+            cargo install --locked bindgen-cli
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build Rust tools (arm64 & x64)
+        working-directory: tools
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Stage and verify Rust tools (arm64)
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/arm64
+          find target/aarch64-apple-darwin/release -maxdepth 1 -type f -perm +111 -print0 | while IFS= read -r -d '' f; do
+            if file "$f" | grep -Eq "Mach-O .* executable"; then
+              cp "$f" dist/arm64/
+            fi
+          done
+          ls -la dist/arm64
+          actual="$(./dist/arm64/idevice-tools --version)"
+          echo "idevice-tools --version => ${actual}"
+          test "${actual}" = "${EXPECTED_VERSION}"
+
+      - name: Stage Rust tools (x64)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/x64
+          find target/x86_64-apple-darwin/release -maxdepth 1 -type f -perm +111 -print0 | while IFS= read -r -d '' f; do
+            if file "$f" | grep -Eq "Mach-O .* executable"; then
+              cp "$f" dist/x64/
+            fi
+          done
+          ls -la dist/x64
+          test -x ./dist/x64/idevice-tools
+          file ./dist/x64/idevice-tools | grep -q "x86_64"
+
+      - name: Build macOS+iOS XCFramework
+        if: needs.validate.outputs.build_xcframework == 'true'
+        run: just xcframework
+
+      - name: Upload Rust tools (arm64)
+        uses: actions/upload-artifact@v7
+        with:
+          name: idevice-tools-macos-arm
+          path: dist/arm64/*
+          if-no-files-found: error
+
+      - name: Upload Rust tools (x64)
+        uses: actions/upload-artifact@v7
+        with:
+          name: idevice-tools-macos-intel
+          path: dist/x64/*
+          if-no-files-found: error
+
+      - name: Upload macOS+iOS XCFramework
+        if: needs.validate.outputs.build_xcframework == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: idevice-xcframework
+          path: swift/bundle.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64)
+    needs: [validate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: "true"
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build Rust tools
+        working-directory: tools
+        run: cargo build --release --locked
+
+      - name: Stage and verify Rust tools
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem target\release\*.exe -File | Copy-Item -Destination dist
+          Get-ChildItem dist
+          $actual = (& .\dist\idevice-tools.exe --version).Trim()
+          Write-Host "idevice-tools --version => $actual"
+          if ($actual -ne $env:EXPECTED_VERSION) {
+            throw "Version mismatch: expected '$env:EXPECTED_VERSION', got '$actual'"
+          }
+
+      - name: Upload Rust tools
+        uses: actions/upload-artifact@v7
+        with:
+          name: idevice-tools-windows
+          path: dist\*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download tool artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: idevice-tools-*
+
+      - name: Download XCFramework artifact
+        if: needs.validate.outputs.build_xcframework == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: idevice-xcframework
+          path: artifacts/idevice-xcframework
+
+      - name: Package release archives and checksums
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          BUILD_XCFRAMEWORK: ${{ needs.validate.outputs.build_xcframework }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for dir in artifacts/idevice-tools-*; do
+            name="$(basename "$dir")"
+            case "$name" in
+              *-windows) ;;
+              *) chmod +x "$dir"/* ;;
+            esac
+            (cd "$dir" && zip -r "${GITHUB_WORKSPACE}/release/${name}-${RELEASE_TAG}.zip" .)
+          done
+          if [ "${BUILD_XCFRAMEWORK}" = "true" ]; then
+            cp artifacts/idevice-xcframework/bundle.zip "release/idevice-xcframework-${RELEASE_TAG}.zip"
+          fi
+          (cd release && sha256sum *.zip | sort -k2 > SHA256SUMS.txt)
+          ls -lh release
+          cat release/SHA256SUMS.txt
+
+      - name: Generate release notes header
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          python3 scripts/release.py notes \
+            --tag "${RELEASE_TAG}" \
+            --assets-dir release \
+            --output "${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.validate.outputs.tag }}
+          name: ${{ needs.validate.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: release/*
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}
+          draft: ${{ needs.validate.outputs.draft == 'true' }}
+          fail_on_unmatched_files: true

@@ -21,3 +21,5 @@ xcuserdata
 ._*
 *.vcxproj.user
 .vs
+__pycache__/
+*.py[cod]

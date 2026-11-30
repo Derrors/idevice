@@ -88,3 +88,17 @@ apple-build: # requires a Mac
   # macOS (native) – no special env needed
   cargo build --release --target aarch64-apple-darwin
   cargo build --release --target x86_64-apple-darwin
+
+# ---- Fork release helpers --------------------------------------------------
+
+release-status:
+  python3 scripts/release.py status
+
+release-validate tag="":
+  python3 scripts/release.py validate --tag "{{tag}}"
+
+release-bump version="next":
+  python3 scripts/release.py bump {{version}}
+
+release version="next":
+  python3 scripts/release.py prepare {{version}}
