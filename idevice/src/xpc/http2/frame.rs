@@ -62,6 +62,13 @@ impl Frame {
 
         let frame = match frame_type {
             0x00 => {
+                // RFC 9113 §6.1: DATA frames MUST be associated with a stream;
+                // stream_id 0 is a connection-level PROTOCOL_ERROR.
+                if stream_id == 0 {
+                    return Err(IdeviceError::UnexpectedResponse(
+                        "HTTP/2 DATA frame received with stream_id 0".into(),
+                    ));
+                }
                 // RFC 9113 §6.1: handle optional PADDED flag (0x08). Flow
                 // control counts the entire frame payload length including pad
                 // length byte and padding (RFC 9113 §6.9.1).
@@ -89,7 +96,15 @@ impl Frame {
                 })
             }
             0x01 => Self::Headers(HeadersFrame { stream_id }),
-            0x03 => Self::RstStream(RstStreamFrame { stream_id }),
+            0x03 => {
+                // RFC 9113 §6.4: RST_STREAM MUST NOT have stream_id 0.
+                if stream_id == 0 {
+                    return Err(IdeviceError::UnexpectedResponse(
+                        "HTTP/2 RST_STREAM frame received with stream_id 0".into(),
+                    ));
+                }
+                Self::RstStream(RstStreamFrame { stream_id })
+            }
             0x04 => {
                 if !body.len().is_multiple_of(6) {
                     return Err(IdeviceError::UnexpectedResponse(

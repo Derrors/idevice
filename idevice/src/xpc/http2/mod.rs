@@ -18,6 +18,9 @@ const HTTP2_MAGIC: &[u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes();
 /// SETTINGS `InitialWindowSize`.
 const DEFAULT_WINDOW: i64 = 65535;
 
+/// Maximum legal HTTP/2 flow-control window size (`2^31 - 1`, RFC 9113 §6.9.1).
+const MAX_WINDOW_SIZE: i64 = 0x7FFF_FFFF;
+
 /// Upper bound on how long [`Http2Client::send`] waits for the peer to replenish
 /// a stalled flow-control window before failing with `TimedOut`.
 const DEFAULT_FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -234,8 +237,10 @@ impl<R: ReadWrite> Http2Client<R> {
                 })??;
             }
 
-            let avail = self.available_send_window(stream_id) as usize;
-            let take = (payload.len() - offset).min(MAX_FRAME_SIZE).min(avail);
+            let avail = self
+                .available_send_window(stream_id)
+                .min(MAX_FRAME_SIZE as i64) as usize;
+            let take = (payload.len() - offset).min(avail);
             let is_last = offset + take == payload.len();
             let frame = frame::DataFrame {
                 stream_id,
@@ -310,19 +315,30 @@ impl<R: ReadWrite> Http2Client<R> {
         match frame {
             frame::Frame::Settings(settings_frame) if settings_frame.flags & 0x01 == 0 => {
                 // Adjust every existing stream's send window by the delta in the
-                // new InitialWindowSize (RFC 9113 §6.9.2), then ack.
+                // new InitialWindowSize (RFC 9113 §6.9.2), then ack on stream 0.
                 for setting in &settings_frame.settings {
                     if let frame::Setting::InitialWindowSize(new) = setting {
+                        if (*new as i64) > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 SETTINGS InitialWindowSize exceeds 2^31-1".into(),
+                            ));
+                        }
                         let delta = *new as i64 - self.peer_initial_window;
                         self.peer_initial_window = *new as i64;
                         for w in self.stream_send_windows.values_mut() {
-                            *w += delta;
+                            let updated = w.saturating_add(delta);
+                            if updated > MAX_WINDOW_SIZE {
+                                return Err(IdeviceError::UnexpectedResponse(
+                                    "HTTP/2 stream send window overflow after SETTINGS".into(),
+                                ));
+                            }
+                            *w = updated;
                         }
                     }
                 }
                 let ack = frame::SettingsFrame {
                     settings: Vec::new(),
-                    stream_id: settings_frame.stream_id,
+                    stream_id: 0,
                     flags: 1,
                 }
                 .serialize();
@@ -341,13 +357,28 @@ impl<R: ReadWrite> Http2Client<R> {
             frame::Frame::WindowUpdate(w) => {
                 if w.increment_size > 0 {
                     if w.stream_id == 0 {
-                        self.conn_send_window += w.increment_size as i64;
+                        let updated = self
+                            .conn_send_window
+                            .saturating_add(w.increment_size as i64);
+                        if updated > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 connection flow-control window overflow".into(),
+                            ));
+                        }
+                        self.conn_send_window = updated;
                     } else {
                         let initial = self.peer_initial_window;
-                        *self
+                        let entry = self
                             .stream_send_windows
                             .entry(w.stream_id)
-                            .or_insert(initial) += w.increment_size as i64;
+                            .or_insert(initial);
+                        let updated = entry.saturating_add(w.increment_size as i64);
+                        if updated > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 stream flow-control window overflow".into(),
+                            ));
+                        }
+                        *entry = updated;
                     }
                 }
             }
@@ -748,5 +779,46 @@ mod tests {
                 .is_err(),
             "must not emit stream WINDOW_UPDATE after END_STREAM"
         );
+    }
+
+    #[test]
+    fn rejects_stream_zero_data_and_rst_stream() {
+        let data0 = DataFrame {
+            stream_id: 0,
+            payload: b"hi".to_vec(),
+            wire_len: 2,
+            end_stream: false,
+        }
+        .serialize();
+        assert!(matches!(
+            Frame::parse(&data0),
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
+
+        // RST_STREAM (type 0x03), length 4, stream_id 0, error code 0.
+        let rst0 = [0x00, 0x00, 0x04, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            Frame::parse(&rst0),
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_window_update_overflow() {
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        // Default conn send window is 65_535; adding 0x7FFF_FFFF overflows 2^31 - 1.
+        let wu = WindowUpdateFrame {
+            increment_size: 0x7FFF_FFFF,
+            stream_id: 0,
+        }
+        .to_bytes();
+        peer_io.write_all(&wu).await.unwrap();
+        assert!(matches!(
+            client.read(1).await,
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
     }
 }

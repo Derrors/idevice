@@ -217,6 +217,7 @@ impl OsTraceRelayClient {
         }
 
         // Read archive data
+        const MAX_ARCHIVE_CHUNK_LEN: u32 = 64 * 1024 * 1024;
         loop {
             match self.idevice.read_raw(1).await {
                 Ok(data) if data[0] == 0x03 => {
@@ -227,6 +228,11 @@ impl OsTraceRelayClient {
                         length_bytes[2],
                         length_bytes[3],
                     ]);
+                    if length > MAX_ARCHIVE_CHUNK_LEN {
+                        return Err(IdeviceError::UnexpectedResponse(format!(
+                            "os_trace_relay archive chunk length ({length}) exceeds maximum ({MAX_ARCHIVE_CHUNK_LEN})"
+                        )));
+                    }
                     let data = self.idevice.read_raw(length as usize).await?;
                     out.write_all(&data).await?;
                 }

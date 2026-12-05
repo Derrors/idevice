@@ -363,7 +363,8 @@ impl XPCObject {
                 if num_entries > Self::cursor_remaining(cursor) / 8 {
                     return Err(XpcError::MalformedXpc.into());
                 }
-                let mut ret = IndexMap::with_capacity(num_entries);
+                const MAX_INITIAL_CAPACITY: usize = 4096;
+                let mut ret = IndexMap::with_capacity(num_entries.min(MAX_INITIAL_CAPACITY));
                 for _ in 0..num_entries {
                     let mut key_buf = Vec::new();
                     BufRead::read_until(&mut cursor, 0, &mut key_buf)?;
@@ -396,7 +397,8 @@ impl XPCObject {
                     return Err(XpcError::MalformedXpc.into());
                 }
 
-                let mut ret = Vec::with_capacity(num_entries);
+                const MAX_INITIAL_CAPACITY: usize = 4096;
+                let mut ret = Vec::with_capacity(num_entries.min(MAX_INITIAL_CAPACITY));
                 for _i in 0..num_entries {
                     ret.push(Self::decode_object(cursor, depth + 1)?);
                 }

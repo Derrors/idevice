@@ -91,6 +91,20 @@ impl NsErrorInfo {
             _ => return None,
         };
 
+        // CoreDevice Swift Codable errors wrap nested errors as
+        // `{"error": {"domain": ..., "code": ..., "userInfo": ...}}`.
+        if let Some(inner) = dict.get("error")
+            && !dict.contains_key("domain")
+            && !dict.contains_key("NSDomain")
+            && !dict.contains_key("code")
+            && !dict.contains_key("NSCode")
+            && !dict.contains_key("userInfo")
+            && !dict.contains_key("NSUserInfo")
+            && !dict.contains_key("userInfoWithNSSecureCoding")
+        {
+            return Self::from_plist_inner(inner, depth + 1);
+        }
+
         let mut domain = get_nonempty_str(dict, &["domain", "NSDomain"]);
         let mut code = dict
             .get("code")
@@ -242,15 +256,15 @@ impl NsErrorInfo {
                     };
                     match key {
                         "NSLocalizedDescription" | "NSDebugDescription" if desc.is_none() => {
-                            if let Some(s) = val.as_string().filter(|s| !s.is_empty()) {
-                                *desc = Some(s.to_owned());
+                            if let Some(s) = extract_nonempty_str(val) {
+                                *desc = Some(s);
                             }
                         }
                         "NSLocalizedFailureReason" | "NSLocalizedRecoverySuggestion"
                             if reason.is_none() =>
                         {
-                            if let Some(s) = val.as_string().filter(|s| !s.is_empty()) {
-                                *reason = Some(s.to_owned());
+                            if let Some(s) = extract_nonempty_str(val) {
+                                *reason = Some(s);
                             }
                         }
                         "NSUnderlyingError" if underlying.is_none() => {
@@ -288,16 +302,33 @@ pub fn format_ns_error_archive(bytes: &[u8]) -> Option<String> {
     NsErrorInfo::from_archive_bytes(bytes).and_then(|info| info.format_message())
 }
 
+/// Extracts a non-empty string either directly (`Value::String`) or from a
+/// CoreDevice Swift Codable string wrapper (`{"string": "..."}`).
+fn extract_nonempty_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Dictionary(d) => d
+            .get("string")
+            .and_then(Value::as_string)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
 fn get_nonempty_str(dict: &Dictionary, keys: &[&str]) -> Option<String> {
     for &key in keys {
-        if let Some(s) = dict.get(key).and_then(Value::as_string)
-            && !s.is_empty()
-        {
-            return Some(s.to_owned());
+        if let Some(s) = dict.get(key).and_then(extract_nonempty_str) {
+            return Some(s);
         }
     }
     None
 }
+
+/// Maximum total `$objects` visits allowed while resolving an `NSKeyedArchive`.
+/// Bounds DAG amplification bombs (`obj[k] = [Uid(k+1), Uid(k+1)]`) even within
+/// [`MAX_ARCHIVE_DEPTH`].
+const MAX_ARCHIVE_NODES: usize = 4096;
 
 /// Decode an `NSKeyedArchive` binary/XML plist, recursively resolving `$objects`
 /// `Uid` references through collections AND custom Objective-C classes such as
@@ -311,7 +342,8 @@ pub(crate) fn resolve_ns_keyed_archive(bytes: &[u8]) -> Option<Value> {
         .get("root")
         .or_else(|| top.values().next())
         .and_then(uid_index)?;
-    resolve_object(objects, root_uid, 0)
+    let mut budget = MAX_ARCHIVE_NODES;
+    resolve_object(objects, root_uid, 0, &mut budget)
 }
 
 fn uid_index(v: &Value) -> Option<usize> {
@@ -321,10 +353,16 @@ fn uid_index(v: &Value) -> Option<usize> {
     }
 }
 
-fn resolve_object(objects: &[Value], idx: usize, depth: usize) -> Option<Value> {
-    if depth > MAX_ARCHIVE_DEPTH {
+fn resolve_object(
+    objects: &[Value],
+    idx: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Value> {
+    if depth > MAX_ARCHIVE_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let obj = objects.get(idx)?;
     match obj {
         Value::String(s) if s == "$null" => None,
@@ -334,13 +372,18 @@ fn resolve_object(objects: &[Value], idx: usize, depth: usize) -> Option<Value> 
         | Value::Boolean(_)
         | Value::Date(_)
         | Value::Data(_) => Some(obj.clone()),
-        Value::Uid(u) => resolve_object(objects, usize::try_from(u.get()).ok()?, depth + 1),
+        Value::Uid(u) => resolve_object(objects, usize::try_from(u.get()).ok()?, depth + 1, budget),
         Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
+            let mut out = Vec::with_capacity(arr.len().min(MAX_ARCHIVE_NODES));
             for item in arr {
+                if *budget == 0 {
+                    return None;
+                }
                 if let Some(i) = uid_index(item) {
-                    if let Some(v) = resolve_object(objects, i, depth + 1) {
+                    if let Some(v) = resolve_object(objects, i, depth + 1, budget) {
                         out.push(v);
+                    } else if *budget == 0 {
+                        return None;
                     }
                 } else {
                     out.push(item.clone());
@@ -375,12 +418,21 @@ fn resolve_object(objects: &[Value], idx: usize, depth: usize) -> Option<Value> 
                     d.get("NS.objects").and_then(Value::as_array),
                 ) {
                     for (k, v) in keys.iter().zip(vals.iter()) {
+                        if *budget == 0 {
+                            return None;
+                        }
                         let Some(ki) = uid_index(k) else { continue };
                         let Some(vi) = uid_index(v) else { continue };
-                        let Some(key_val) = resolve_object(objects, ki, depth + 1) else {
+                        let Some(key_val) = resolve_object(objects, ki, depth + 1, budget) else {
+                            if *budget == 0 {
+                                return None;
+                            }
                             continue;
                         };
-                        let Some(val_val) = resolve_object(objects, vi, depth + 1) else {
+                        let Some(val_val) = resolve_object(objects, vi, depth + 1, budget) else {
+                            if *budget == 0 {
+                                return None;
+                            }
                             continue;
                         };
                         let key_str = match key_val {
@@ -397,10 +449,15 @@ fn resolve_object(objects: &[Value], idx: usize, depth: usize) -> Option<Value> 
                 let mut out = Vec::new();
                 if let Some(items) = d.get("NS.objects").and_then(Value::as_array) {
                     for item in items {
-                        if let Some(i) = uid_index(item)
-                            && let Some(v) = resolve_object(objects, i, depth + 1)
-                        {
-                            out.push(v);
+                        if *budget == 0 {
+                            return None;
+                        }
+                        if let Some(i) = uid_index(item) {
+                            if let Some(v) = resolve_object(objects, i, depth + 1, budget) {
+                                out.push(v);
+                            } else if *budget == 0 {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -414,9 +471,14 @@ fn resolve_object(objects: &[Value], idx: usize, depth: usize) -> Option<Value> 
                 if k == "$class" {
                     continue;
                 }
+                if *budget == 0 {
+                    return None;
+                }
                 if let Some(i) = uid_index(v) {
-                    if let Some(resolved) = resolve_object(objects, i, depth + 1) {
+                    if let Some(resolved) = resolve_object(objects, i, depth + 1, budget) {
                         out.insert(k.clone(), resolved);
+                    } else if *budget == 0 {
+                        return None;
                     }
                 } else {
                     out.insert(k.clone(), v.clone());
@@ -553,6 +615,72 @@ mod tests {
         assert_eq!(
             format_ns_error(&Value::Dictionary(envelope)).as_deref(),
             Some("com.apple.dt.CoreDeviceError (code 404)")
+        );
+    }
+
+    #[test]
+    fn dag_archive_amplification_terminates_under_budget() {
+        // 30-level binary DAG where obj[k] = [Uid(k+1), Uid(k+1)]: fits within
+        // MAX_ARCHIVE_DEPTH (32) but expands to ~2^30 nodes without a visit budget.
+        let levels = 30usize;
+        let mut objects = Vec::with_capacity(levels + 2);
+        objects.push(Value::String("$null".into()));
+        for k in 1..levels {
+            let next = Value::Uid(Uid::new((k + 1) as u64));
+            objects.push(Value::Array(vec![next.clone(), next]));
+        }
+        objects.push(Value::String("leaf".into()));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+        let mut archive = Dictionary::new();
+        archive.insert("$archiver".into(), "NSKeyedArchiver".into());
+        archive.insert("$version".into(), Value::Integer(100000i64.into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert("$objects".into(), Value::Array(objects));
+
+        let bytes = encode_bplist(&Value::Dictionary(archive));
+        assert!(resolve_ns_keyed_archive(&bytes).is_none());
+    }
+
+    #[test]
+    fn decodes_core_device_swift_codable_userinfo_wrappers() {
+        let mut desc_wrap = Dictionary::new();
+        desc_wrap.insert("string".into(), "Unable to launch app.".into());
+
+        let mut inner_reason = Dictionary::new();
+        inner_reason.insert("string".into(), "Device is locked.".into());
+        let mut inner_ui = Dictionary::new();
+        inner_ui.insert(
+            "NSLocalizedFailureReason".into(),
+            Value::Dictionary(inner_reason),
+        );
+        let mut inner_err = Dictionary::new();
+        inner_err.insert("domain".into(), "FBSOpenApplicationErrorDomain".into());
+        inner_err.insert("code".into(), Value::Integer(7i64.into()));
+        inner_err.insert("userInfo".into(), Value::Dictionary(inner_ui));
+
+        let mut underlying_wrap = Dictionary::new();
+        underlying_wrap.insert("error".into(), Value::Dictionary(inner_err));
+
+        let mut outer_ui = Dictionary::new();
+        outer_ui.insert(
+            "NSLocalizedDescription".into(),
+            Value::Dictionary(desc_wrap),
+        );
+        outer_ui.insert(
+            "NSUnderlyingError".into(),
+            Value::Dictionary(underlying_wrap),
+        );
+
+        let mut envelope = Dictionary::new();
+        envelope.insert("domain".into(), "com.apple.dt.CoreDeviceError".into());
+        envelope.insert("code".into(), Value::Integer(10002i64.into()));
+        envelope.insert("userInfo".into(), Value::Dictionary(outer_ui));
+
+        assert_eq!(
+            format_ns_error(&Value::Dictionary(envelope)).as_deref(),
+            Some("Unable to launch app.: Device is locked.")
         );
     }
 }

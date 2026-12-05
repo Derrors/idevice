@@ -324,10 +324,14 @@ impl Aux {
             return Err(IdeviceError::NotEnoughBytes(bytes.len(), body_end as usize));
         }
 
+        // Bound reads to `..body_end` so `parse_primitive` cannot read trailing
+        // bytes past the declared aux payload length.
+        let mut body_cursor = Cursor::new(&bytes[..body_end as usize]);
+        body_cursor.set_position(16);
         let mut values = Vec::new();
-        while cursor.position() < body_end {
-            let _key = Self::parse_primitive(&mut cursor)?;
-            let value = Self::parse_primitive(&mut cursor)?;
+        while body_cursor.position() < body_end {
+            let _key = Self::parse_primitive(&mut body_cursor)?;
+            let value = Self::parse_primitive(&mut body_cursor)?;
             values.push(value);
         }
 
@@ -646,7 +650,7 @@ impl Message {
                     let conversation_index =
                         u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
                     if conversation_index.is_multiple_of(2) {
-                        -wire_channel
+                        wire_channel.wrapping_neg()
                     } else {
                         wire_channel
                     }
@@ -673,10 +677,9 @@ impl Message {
                         "DVT message size exceeds maximum ({MAX_DVT_MESSAGE_LEN} bytes)"
                     ))
                 })?;
-            packet_data.reserve(frag_len);
-            let mut buf = vec![0u8; frag_len];
-            reader.read_exact(&mut buf).await?;
-            packet_data.extend_from_slice(&buf);
+            let start = packet_data.len();
+            packet_data.resize(new_total, 0);
+            reader.read_exact(&mut packet_data[start..]).await?;
             debug_assert_eq!(packet_data.len(), new_total);
             if header.fragment_id == header.fragment_count - 1 {
                 break header;

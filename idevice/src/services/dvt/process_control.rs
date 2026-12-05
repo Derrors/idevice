@@ -52,6 +52,7 @@ pub struct ProcessControlClient<'a, R: ReadWrite> {
     channel: Channel<'a, R>,
 }
 
+#[cfg(feature = "xctest")]
 fn parse_u64_value(value: &Value) -> Option<u64> {
     match value {
         Value::Integer(v) => v.as_unsigned(),
@@ -60,61 +61,15 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
     }
 }
 
-fn extract_ns_error_message(value: &Value) -> Option<String> {
-    let dict = match value {
-        Value::Dictionary(dict) => dict,
-        _ => return None,
-    };
-
-    let user_info = match dict.get("NSUserInfo") {
-        Some(Value::Array(items)) => items,
-        _ => {
-            return dict
-                .get("NSLocalizedDescription")
-                .and_then(Value::as_string)
-                .map(ToOwned::to_owned);
-        }
-    };
-
-    let mut description = dict
-        .get("NSLocalizedDescription")
-        .and_then(Value::as_string)
-        .map(ToOwned::to_owned);
-    let mut reason = dict
-        .get("NSLocalizedFailureReason")
-        .and_then(Value::as_string)
-        .map(ToOwned::to_owned);
-
-    for entry in user_info {
-        let Value::Dictionary(item) = entry else {
-            continue;
-        };
-
-        let key = item.get("key").and_then(Value::as_string);
-        let value = item.get("value");
-
-        match (key, value) {
-            (Some("NSLocalizedDescription"), Some(Value::String(s))) if description.is_none() => {
-                description = Some(s.clone());
-            }
-            (Some("NSLocalizedFailureReason"), Some(Value::String(s))) if reason.is_none() => {
-                reason = Some(s.clone());
-            }
-            (Some("NSUnderlyingError"), Some(v)) => {
-                if let Some(message) = extract_ns_error_message(v) {
-                    return Some(message);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    match (description, reason) {
-        (Some(description), Some(reason)) => Some(format!("{description}: {reason}")),
-        (Some(description), None) => Some(description),
-        (None, Some(reason)) => Some(reason),
-        (None, None) => None,
-    }
+fn format_launch_error(res: &crate::dvt::message::Message) -> Option<String> {
+    res.raw_data
+        .as_deref()
+        .and_then(crate::utils::ns_error::format_ns_error_archive)
+        .or_else(|| {
+            res.data
+                .as_ref()
+                .and_then(crate::utils::ns_error::format_ns_error)
+        })
 }
 
 impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
@@ -198,7 +153,7 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
             )
             .await?;
 
-        match res.data {
+        match &res.data {
             Some(Value::Integer(p)) => match p.as_unsigned() {
                 Some(p) => Ok(p),
                 None => {
@@ -209,6 +164,10 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
                 }
             },
             _ => {
+                if let Some(message) = format_launch_error(&res) {
+                    warn!("Launch failed: {message}");
+                    return Err(IdeviceError::InternalError(message));
+                }
                 warn!("Did not get integer response");
                 Err(IdeviceError::UnexpectedResponse(
                     "expected integer PID in launch app response".into(),
@@ -231,6 +190,7 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
     ///
     /// # Returns
     /// * `Ok(u64)` - PID of the launched process
+    #[cfg(feature = "xctest")]
     pub(crate) async fn launch_with_options(
         &mut self,
         bundle_id: impl Into<String>,
@@ -254,17 +214,14 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
                 ]),
             )
             .await?;
-        match res.data {
-            Some(v) => parse_u64_value(&v).ok_or_else(|| {
-                if let Some(message) = extract_ns_error_message(&v) {
+        match res.data.as_ref().and_then(parse_u64_value) {
+            Some(pid) => Ok(pid),
+            None => {
+                if let Some(message) = format_launch_error(&res) {
                     warn!("Launch failed: {message}");
-                    return IdeviceError::InternalError(message);
+                    return Err(IdeviceError::InternalError(message));
                 }
-                warn!("PID wasn't parseable: {v:?}");
-                IdeviceError::UnexpectedResponse("unexpected response".into())
-            }),
-            _ => {
-                warn!("Did not get integer response from launchSuspendedProcess");
+                warn!("PID wasn't parseable: {:?}", res.data);
                 Err(IdeviceError::UnexpectedResponse(
                     "unexpected response".into(),
                 ))
