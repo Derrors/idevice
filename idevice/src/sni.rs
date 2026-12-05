@@ -1,6 +1,9 @@
 //! Lockdown certificates identify a paired device by its public key. They do not
 //! have a DNS name, may use X.509 v1–v3, and may be reissued with the same key.
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerMisbehaved, SignatureScheme,
@@ -242,6 +245,70 @@ impl ServerCertVerifier for PairedDeviceVerifier {
     }
 }
 
+/// Bounded per-device cache of `Arc<ClientConfig>`.
+///
+/// Keyed by `(device_certificate, host_certificate, host_private_key)` rather
+/// than a global singleton: every lockdown connection presents SNI `"Device"`,
+/// so sharing a single `ClientConfig` across different devices would mix their
+/// rustls resumption session caches.
+const MAX_CACHED_TLS_CONFIGS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TlsConfigKey {
+    device_cert: Vec<u8>,
+    host_cert: Vec<u8>,
+    host_key: Vec<u8>,
+}
+
+impl TlsConfigKey {
+    fn from_pairing(pairing: &PairingFile) -> Self {
+        Self {
+            device_cert: pairing.device_certificate.as_ref().to_vec(),
+            host_cert: pairing.host_certificate.as_ref().to_vec(),
+            host_key: pairing.host_private_key.clone(),
+        }
+    }
+
+    fn matches(&self, pairing: &PairingFile) -> bool {
+        self.device_cert.as_slice() == pairing.device_certificate.as_ref()
+            && self.host_cert.as_slice() == pairing.host_certificate.as_ref()
+            && self.host_key.as_slice() == pairing.host_private_key.as_slice()
+    }
+}
+
+fn tls_config_cache() -> &'static Mutex<VecDeque<(TlsConfigKey, Arc<ClientConfig>)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(TlsConfigKey, Arc<ClientConfig>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_TLS_CONFIGS)))
+}
+
+pub fn cached_client_config(pairing: &PairingFile) -> Result<Arc<ClientConfig>, IdeviceError> {
+    let cache = tls_config_cache();
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| k.matches(pairing)) {
+            let entry = guard.remove(pos).expect("index came from position()");
+            let cfg = Arc::clone(&entry.1);
+            guard.push_back(entry);
+            return Ok(cfg);
+        }
+    }
+
+    let built = Arc::new(create_client_config(pairing)?);
+    let key = TlsConfigKey::from_pairing(pairing);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        let entry = guard.remove(pos).expect("index came from position()");
+        let cfg = Arc::clone(&entry.1);
+        guard.push_back(entry);
+        return Ok(cfg);
+    }
+    if guard.len() >= MAX_CACHED_TLS_CONFIGS {
+        guard.pop_front();
+    }
+    guard.push_back((key, Arc::clone(&built)));
+    Ok(built)
+}
+
 pub fn create_client_config(pairing: &PairingFile) -> Result<ClientConfig, IdeviceError> {
     let device_key = extract_spki(pairing.device_certificate.as_ref())
         .map_err(|_| IdeviceError::DeviceIdentityVerification)?;
@@ -319,5 +386,43 @@ mod tests {
         with_trailing.push(0x00);
         assert!(extract_spki(&with_trailing).is_err());
         assert!(extract_spki(&[]).is_err());
+    }
+
+    #[test]
+    fn cached_client_config_reuses_same_device_and_isolates_distinct_devices() {
+        crate::ensure_default_crypto_provider();
+
+        let make_pairing = |cn: &str| {
+            let dev = rcgen::generate_simple_self_signed(vec![cn.to_string()]).unwrap();
+            let host = rcgen::generate_simple_self_signed(vec!["host".to_string()]).unwrap();
+            PairingFile {
+                device_certificate: dev.cert.der().clone(),
+                host_private_key: host.signing_key.serialize_pem().into_bytes(),
+                host_certificate: host.cert.der().clone(),
+                root_private_key: Vec::new(),
+                root_certificate: host.cert.der().clone(),
+                system_buid: "SYS".into(),
+                host_id: "HOST".into(),
+                escrow_bag: None,
+                wifi_mac_address: "00:00:00:00:00:00".into(),
+                udid: None,
+            }
+        };
+
+        let dev_a = make_pairing("device-a");
+        let dev_b = make_pairing("device-b");
+
+        let cfg_a1 = cached_client_config(&dev_a).unwrap();
+        let cfg_a2 = cached_client_config(&dev_a).unwrap();
+        let cfg_b = cached_client_config(&dev_b).unwrap();
+
+        assert!(
+            Arc::ptr_eq(&cfg_a1, &cfg_a2),
+            "same pairing credentials must hit the per-device TLS config cache"
+        );
+        assert!(
+            !Arc::ptr_eq(&cfg_a1, &cfg_b),
+            "distinct devices must never share a rustls ClientConfig"
+        );
     }
 }

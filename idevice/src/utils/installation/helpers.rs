@@ -20,6 +20,19 @@ pub const IPCC_REMOTE_FILE: &str = "idevice.ipcc";
 
 pub const IPA_REMOTE_FILE: &str = "idevice.ipa";
 
+/// Build a collision-resistant staging path under [`PUBLIC_STAGING`] while
+/// preserving any file/bundle extension (e.g. `.ipa`, `.ipcc`, `.app`) so
+/// concurrent installs or retries never overwrite each other's staged upload.
+fn unique_staging_path(base_name: &str) -> String {
+    let suffix: u64 = rand::random();
+    match base_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{PUBLIC_STAGING}/{stem}-{suffix:016x}.{ext}")
+        }
+        _ => format!("{PUBLIC_STAGING}/{base_name}-{suffix:016x}"),
+    }
+}
+
 /// Result of a prepared upload, containing the remote path to use in Install/Upgrade
 pub struct InstallPackage {
     /// Path inside the AFC jail for InstallationProxy `PackagePath`
@@ -218,7 +231,7 @@ async fn upload_file_to_public_staging<P: AsRef<[u8]>>(
 
     let package_type = determine_package_type(&file).await?;
 
-    let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
+    let remote_path = unique_staging_path(package_type.get_remote_file()?);
 
     afc_upload_file(&mut afc, file, &remote_path).await?;
 
@@ -251,7 +264,7 @@ async fn upload_file_to_public_staging_rsd<P: AsRef<[u8]>>(
 
     let package_type = determine_package_type(&file).await?;
 
-    let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
+    let remote_path = unique_staging_path(package_type.get_remote_file()?);
 
     afc_upload_file(&mut afc, file, &remote_path).await?;
 
@@ -285,7 +298,7 @@ async fn upload_dir_to_public_staging<P: AsRef<Path>>(
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or(IPA_REMOTE_FILE.to_string());
 
-    let remote_path = format!("{PUBLIC_STAGING}/{remote_folder_name}");
+    let remote_path = unique_staging_path(&remote_folder_name);
 
     afc_upload_dir(&mut afc, file, &remote_path).await?;
 
@@ -315,7 +328,7 @@ async fn upload_dir_to_public_staging_rsd<P: AsRef<Path>>(
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or(IPA_REMOTE_FILE.to_string());
 
-    let remote_path = format!("{PUBLIC_STAGING}/{remote_folder_name}");
+    let remote_path = unique_staging_path(&remote_folder_name);
 
     afc_upload_dir(&mut afc, file, &remote_path).await?;
 
@@ -411,4 +424,25 @@ pub async fn prepare_dir_upload_rsd(
         remote_package_path,
         options: full_options,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_staging_path_preserves_extension_and_avoids_collisions() {
+        let a = unique_staging_path(IPA_REMOTE_FILE);
+        let b = unique_staging_path(IPA_REMOTE_FILE);
+        assert!(a.starts_with("PublicStaging/idevice-"));
+        assert!(a.ends_with(".ipa"));
+        assert_ne!(a, b);
+
+        let app = unique_staging_path("WebDriverAgentRunner-Runner.app");
+        assert!(app.starts_with("PublicStaging/WebDriverAgentRunner-Runner-"));
+        assert!(app.ends_with(".app"));
+
+        let bare = unique_staging_path("bundle");
+        assert!(bare.starts_with("PublicStaging/bundle-"));
+    }
 }

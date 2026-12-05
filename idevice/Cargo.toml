@@ -85,6 +85,7 @@ libc = "0.2"
 # Rejected by tokio on wasm32-unknown-unknown.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["fs"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # wasm32-unknown-unknown: forward `js` / `wasm_js` features through to the
 # transitive `getrandom` crates so Web Crypto is used for randomness. The

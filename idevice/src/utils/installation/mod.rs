@@ -205,10 +205,9 @@ where
     }
 }
 
-/// Install an application from raw bytes by first uploading them to `PublicStaging` and then
-/// invoking InstallationProxy `Install`.
+/// Install an application from raw bytes by first uploading them to a unique path under
+/// `PublicStaging` and then invoking InstallationProxy `Install`.
 ///
-/// - `remote_name` determines the remote filename under `PublicStaging`.
 /// - `options` is an InstallationProxy ClientOptions dictionary; pass `None` for defaults.
 pub async fn install_bytes(
     provider: &dyn IdeviceProvider,
@@ -234,7 +233,8 @@ pub async fn install_bytes_rsd(
 ///
 /// Tip:
 /// - When embedding assets into the binary, you can pass `include_bytes!("path/to/app.ipa")`
-///   as the `data` argument and choose a desired `remote_name` (e.g. `"MyApp.ipa"`).
+///   as the `data` argument; a unique staging filename is generated automatically under
+///   `PublicStaging`.
 pub async fn install_bytes_with_callback<Fut, S>(
     provider: &dyn IdeviceProvider,
     data: impl AsRef<[u8]>,
@@ -284,10 +284,9 @@ where
     inst.shutdown().await
 }
 
-/// Upgrade an application from raw bytes by first uploading them to `PublicStaging` and then
-/// invoking InstallationProxy `Upgrade`.
+/// Upgrade an application from raw bytes by first uploading them to a unique path under
+/// `PublicStaging` and then invoking InstallationProxy `Upgrade`.
 ///
-/// - `remote_name` determines the remote filename under `PublicStaging`.
 /// - `options` is an InstallationProxy ClientOptions dictionary; pass `None` for defaults.
 pub async fn upgrade_bytes(
     provider: &dyn IdeviceProvider,
@@ -313,7 +312,8 @@ pub async fn upgrade_bytes_rsd(
 ///
 /// Tip:
 /// - When embedding assets into the binary, you can pass `include_bytes!("path/to/app.ipa")`
-///   as the `data` argument and choose a desired `remote_name` (e.g. `"MyApp.ipa"`).
+///   as the `data` argument; a unique staging filename is generated automatically under
+///   `PublicStaging`.
 pub async fn upgrade_bytes_with_callback<Fut, S>(
     provider: &dyn IdeviceProvider,
     data: impl AsRef<[u8]>,

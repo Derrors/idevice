@@ -53,18 +53,30 @@ impl CoreDeviceProxy {
         Self::with_mtu(idevice, mtu).await
     }
 
-    #[cfg(feature = "tunnel_mtu_probe")]
-    pub async fn connect_with_device_mtu(
+    /// Connects to `CoreDeviceProxy` and performs the CDTunnel handshake with
+    /// an explicit MTU (for example `1280` over Wi-Fi or
+    /// [`crate::tunnel::DEFAULT_MTU`]).
+    pub async fn connect_with_mtu(
         provider: &dyn crate::provider::IdeviceProvider,
+        mtu: u16,
     ) -> Result<Self, IdeviceError> {
         Self::with_mtu(
             crate::connect_service_socket(provider, Self::service_name()).await?,
-            crate::tunnel::DEFAULT_MTU,
+            mtu,
         )
         .await
     }
 
-    async fn with_mtu(mut idevice: Idevice, mtu: u16) -> Result<Self, IdeviceError> {
+    #[cfg(feature = "tunnel_mtu_probe")]
+    pub async fn connect_with_device_mtu(
+        provider: &dyn crate::provider::IdeviceProvider,
+    ) -> Result<Self, IdeviceError> {
+        Self::connect_with_mtu(provider, crate::tunnel::DEFAULT_MTU).await
+    }
+
+    /// Performs the CDTunnel handshake on an already-connected `CoreDeviceProxy`
+    /// socket using an explicit `mtu`.
+    pub async fn with_mtu(mut idevice: Idevice, mtu: u16) -> Result<Self, IdeviceError> {
         let socket = idevice.take_socket()?;
         let tunnel = CdTunnel::handshake_with_mtu(socket, mtu).await?;
         Ok(Self { tunnel })
