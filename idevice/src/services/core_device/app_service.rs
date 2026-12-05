@@ -239,42 +239,42 @@ impl<R: ReadWrite> AppServiceClient<R> {
         platform_options: Option<plist::Dictionary>,
         stdio_uuid: Option<uuid::Uuid>,
     ) -> Result<LaunchResponse, IdeviceError> {
-        let bundle_id = bundle_id.into();
+        self.launch_application_with_payload_url(
+            bundle_id,
+            arguments,
+            kill_existing,
+            start_suspended,
+            environment,
+            platform_options,
+            stdio_uuid,
+            None,
+        )
+        .await
+    }
 
-        let req = crate::plist!({
-            "applicationSpecifier": {
-                "bundleIdentifier": {
-                    "_0": bundle_id
-                }
-            },
-            "options": {
-                "arguments": arguments,
-                "environmentVariables": environment.unwrap_or_default(),
-                "standardIOUsesPseudoterminals": true,
-                "startStopped": start_suspended,
-                "terminateExisting": kill_existing,
-                "user": {
-                    "active": true,
-                },
-                "platformSpecificOptions": plist::Value::Data(plist_to_xml_bytes(&platform_options.unwrap_or_default())),
-            },
-        });
-
-        let req: XPCObject = req.into();
-        let mut req = req.to_dictionary().unwrap();
-        req.insert(
-            "standardIOIdentifiers".into(),
-            match stdio_uuid {
-                Some(u) => {
-                    let u = XPCObject::Uuid(u);
-                    let mut d = crate::xpc::Dictionary::new();
-                    d.insert("standardInput".into(), u.clone());
-                    d.insert("standardOutput".into(), u.clone());
-                    d.insert("standardError".into(), u.clone());
-                    d.into()
-                }
-                None => crate::xpc::Dictionary::new().into(),
-            },
+    /// Launches an application by bundle ID, optionally passing a `payload_url`
+    /// for the app to open (equivalent to `devicectl device process launch --payload-url`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_application_with_payload_url(
+        &mut self,
+        bundle_id: impl Into<String>,
+        arguments: &[&str],
+        kill_existing: bool,
+        start_suspended: bool,
+        environment: Option<plist::Dictionary>,
+        platform_options: Option<plist::Dictionary>,
+        stdio_uuid: Option<uuid::Uuid>,
+        payload_url: Option<&str>,
+    ) -> Result<LaunchResponse, IdeviceError> {
+        let req = build_launch_request(
+            bundle_id.into(),
+            arguments,
+            kill_existing,
+            start_suspended,
+            environment,
+            platform_options,
+            stdio_uuid,
+            payload_url,
         );
 
         let res = self
@@ -372,6 +372,62 @@ impl<R: ReadWrite> AppServiceClient<R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_launch_request(
+    bundle_id: String,
+    arguments: &[&str],
+    kill_existing: bool,
+    start_suspended: bool,
+    environment: Option<plist::Dictionary>,
+    platform_options: Option<plist::Dictionary>,
+    stdio_uuid: Option<uuid::Uuid>,
+    payload_url: Option<&str>,
+) -> crate::xpc::Dictionary {
+    let mut options = crate::plist!(dict {
+        "arguments": arguments,
+        "environmentVariables": environment.unwrap_or_default(),
+        "standardIOUsesPseudoterminals": true,
+        "startStopped": start_suspended,
+        "terminateExisting": kill_existing,
+        "user": {
+            "active": true,
+        },
+        "platformSpecificOptions": plist::Value::Data(plist_to_xml_bytes(&platform_options.unwrap_or_default())),
+    });
+    if let Some(url) = payload_url {
+        let mut payload = plist::Dictionary::new();
+        payload.insert("relative".into(), url.into());
+        options.insert("payloadURL".into(), plist::Value::Dictionary(payload));
+    }
+
+    let req = crate::plist!({
+        "applicationSpecifier": {
+            "bundleIdentifier": {
+                "_0": bundle_id
+            }
+        },
+        "options": options,
+    });
+
+    let req: XPCObject = req.into();
+    let mut req = req.to_dictionary().unwrap();
+    req.insert(
+        "standardIOIdentifiers".into(),
+        match stdio_uuid {
+            Some(u) => {
+                let u = XPCObject::Uuid(u);
+                let mut d = crate::xpc::Dictionary::new();
+                d.insert("standardInput".into(), u.clone());
+                d.insert("standardOutput".into(), u.clone());
+                d.insert("standardError".into(), u.clone());
+                d.into()
+            }
+            None => crate::xpc::Dictionary::new().into(),
+        },
+    );
+    req
+}
+
 /// The `InstalledAppsRequestParams` both app-listing features decode.
 ///
 /// Its last three keys are required even though listing asks for neither
@@ -395,4 +451,46 @@ fn app_list_options(
         "includeContainerPaths": false,
         "requireContainerAccess": false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_request_includes_payload_url_only_when_provided() {
+        let with_url = build_launch_request(
+            "com.apple.mobilesafari".into(),
+            &[],
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("https://example.com/a?b=1"),
+        );
+        let opts = with_url["options"].as_dictionary().unwrap();
+        let payload_url = opts["payloadURL"].as_dictionary().unwrap();
+        assert_eq!(
+            payload_url["relative"].as_string(),
+            Some("https://example.com/a?b=1")
+        );
+
+        let without_url = build_launch_request(
+            "com.apple.mobilesafari".into(),
+            &[],
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !without_url["options"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("payloadURL")
+        );
+    }
 }

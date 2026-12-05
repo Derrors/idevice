@@ -54,8 +54,7 @@ impl CoreDeviceProxy {
     }
 
     /// Connects to `CoreDeviceProxy` and performs the CDTunnel handshake with
-    /// an explicit MTU (for example `1280` over Wi-Fi or
-    /// [`crate::tunnel::DEFAULT_MTU`]).
+    /// an explicit MTU (for example `1280` over Wi-Fi or the default `16000`).
     pub async fn connect_with_mtu(
         provider: &dyn crate::provider::IdeviceProvider,
         mtu: u16,

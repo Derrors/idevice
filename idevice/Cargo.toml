@@ -250,7 +250,8 @@ restore_recovery = ["restore"]
 restore_service = ["xpc"]
 rsd = ["xpc"]
 screenshotr = []
-syslog_relay = ["dep:bytes", "dep:chrono", "dep:uuid"]
+os_trace_relay = ["dep:chrono", "dep:uuid"]
+syslog_relay = ["dep:bytes", "os_trace_relay"]
 tcp = ["tokio/net"]
 tunnel_tcp_stack = ["dep:jktcp"]
 tunnel_mtu_probe = ["core_device_proxy"]
@@ -305,6 +306,7 @@ full = [
   "rsd",
   "screenshotr",
   "springboardservices",
+  "os_trace_relay",
   "syslog_relay",
   "tcp",
   "tunnel_tcp_stack",

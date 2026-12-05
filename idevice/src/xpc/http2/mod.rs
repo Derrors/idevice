@@ -269,7 +269,8 @@ impl<R: ReadWrite> Http2Client<R> {
     /// Effective send window for `stream_id`: the tighter of the connection and
     /// stream windows.
     fn available_send_window(&mut self, stream_id: u32) -> i64 {
-        self.conn_send_window.min(self.stream_send_window(stream_id))
+        self.conn_send_window
+            .min(self.stream_send_window(stream_id))
     }
 
     /// Reads the next buffered payload from whichever of `stream_ids` produces

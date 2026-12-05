@@ -12,9 +12,7 @@ use rsa::{
 use sha2_011::Sha256;
 use x509_cert::{
     Certificate,
-    builder::{
-        Builder, CertificateBuilder, Result as BuilderResult, profile::BuilderProfile,
-    },
+    builder::{Builder, CertificateBuilder, Result as BuilderResult, profile::BuilderProfile},
     certificate::TbsCertificate,
     der::{EncodePem, asn1::GeneralizedTime},
     ext::{
@@ -139,8 +137,7 @@ pub(crate) fn generate_certificates(
     private_key: Option<PrivateKey>,
 ) -> Result<CaReturn, Box<dyn std::error::Error>> {
     // Load device public key
-    let device_public_key =
-        PublicKey::from_pkcs1_pem(std::str::from_utf8(device_public_key_pem)?)?;
+    let device_public_key = PublicKey::from_pkcs1_pem(std::str::from_utf8(device_public_key_pem)?)?;
 
     // Generate or use provided private key
     let private_key = match private_key {
@@ -188,7 +185,10 @@ mod tests {
         let host_cert = Certificate::from_pem(&ca.host_cert).unwrap();
         let dev_cert = Certificate::from_pem(&ca.dev_cert).unwrap();
         assert_eq!(host_cert.tbs_certificate().subject().to_string(), "");
-        assert_eq!(dev_cert.tbs_certificate().subject().to_string(), "CN=Device");
+        assert_eq!(
+            dev_cert.tbs_certificate().subject().to_string(),
+            "CN=Device"
+        );
         assert!(
             std::str::from_utf8(&ca.private_key)
                 .unwrap()

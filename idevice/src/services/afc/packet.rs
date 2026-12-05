@@ -39,15 +39,16 @@ impl AfcPacketHeader {
                 self.entire_len
             )));
         }
-        let header_payload_size = self.header_payload_len.checked_sub(Self::LEN).ok_or_else(
-            || {
-                IdeviceError::UnexpectedResponse(format!(
-                    "AFC header_payload_len ({}) < header size ({})",
-                    self.header_payload_len,
-                    Self::LEN
-                ))
-            },
-        )?;
+        let header_payload_size =
+            self.header_payload_len
+                .checked_sub(Self::LEN)
+                .ok_or_else(|| {
+                    IdeviceError::UnexpectedResponse(format!(
+                        "AFC header_payload_len ({}) < header size ({})",
+                        self.header_payload_len,
+                        Self::LEN
+                    ))
+                })?;
         let payload_size = self
             .entire_len
             .checked_sub(self.header_payload_len)

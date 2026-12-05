@@ -552,7 +552,9 @@ impl LockdownClient {
         };
 
         let ca = crate::ca::generate_certificates(&pub_key, None).map_err(|e| {
-            IdeviceError::UnexpectedResponse(format!("failed to generate pairing certificates: {e}"))
+            IdeviceError::UnexpectedResponse(format!(
+                "failed to generate pairing certificates: {e}"
+            ))
         })?;
         let pair_record = crate::plist!(dict {
             "DevicePublicKey": pub_key,

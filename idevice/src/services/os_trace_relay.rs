@@ -77,14 +77,40 @@ pub enum LogLevel {
     Fault = 11,
 }
 
+/// `StreamFlags` bitmask for `StartActivity` (Apple's private
+/// `os_activity_stream_flag_t`).
+pub mod stream_flags {
+    pub const PAYLOAD: u64 = 0x04;
+    pub const HISTORICAL: u64 = 0x08;
+    pub const CALLSTACK: u64 = 0x10;
+    pub const DEBUG: u64 = 0x20;
+    /// Default flags used by [`super::OsTraceRelayClient::start_trace`]
+    /// (`PAYLOAD | HISTORICAL | CALLSTACK | DEBUG` = 60).
+    pub const DEFAULT: u64 = PAYLOAD | HISTORICAL | CALLSTACK | DEBUG;
+    /// Live activity stream without historical backlog or debug-level traffic
+    /// (`PAYLOAD | CALLSTACK` = 20). Avoids forcing every process on the device
+    /// to emit debug messages.
+    pub const LIVE: u64 = PAYLOAD | CALLSTACK;
+}
+
 impl OsTraceRelayClient {
-    /// Starts the stream of logs from the relay
+    /// Starts the stream of logs from the relay using the default
+    /// `MessageFilter` (`65_535`) and [`stream_flags::DEFAULT`] (`60`).
     ///
     /// # Arguments
     /// * `pid` - An optional pid to stream logs from
-    pub async fn start_trace(
+    pub async fn start_trace(self, pid: Option<u32>) -> Result<OsTraceRelayReceiver, IdeviceError> {
+        self.start_trace_with_flags(pid, 65_535, stream_flags::DEFAULT)
+            .await
+    }
+
+    /// Starts the stream of logs from the relay with explicit `message_filter`
+    /// and `stream_flags` (see [`stream_flags`]).
+    pub async fn start_trace_with_flags(
         mut self,
         pid: Option<u32>,
+        message_filter: u64,
+        stream_flags: u64,
     ) -> Result<OsTraceRelayReceiver, IdeviceError> {
         let pid = match pid {
             Some(p) => p as i64,
@@ -93,8 +119,8 @@ impl OsTraceRelayClient {
         let req = crate::plist!({
             "Request": "StartActivity",
             "Pid": pid,
-            "MessageFilter": 65_535,
-            "StreamFlags": 60
+            "MessageFilter": message_filter,
+            "StreamFlags": stream_flags
         });
 
         self.idevice.send_bplist(req).await?;

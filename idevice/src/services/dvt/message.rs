@@ -317,9 +317,9 @@ impl Aux {
         let _type_and_flags = Self::read_u32(&mut cursor)?;
         let _unknown_flags = Self::read_u32(&mut cursor)?;
         let body_len = Self::read_u64(&mut cursor)?;
-        let body_end = 16u64.checked_add(body_len).ok_or_else(|| {
-            IdeviceError::UnexpectedResponse("DVT aux body_len overflow".into())
-        })?;
+        let body_end = 16u64
+            .checked_add(body_len)
+            .ok_or_else(|| IdeviceError::UnexpectedResponse("DVT aux body_len overflow".into()))?;
         if body_end > bytes.len() as u64 {
             return Err(IdeviceError::NotEnoughBytes(bytes.len(), body_end as usize));
         }
@@ -577,12 +577,31 @@ impl PayloadHeader {
         res
     }
 
-    /// Creates header for method invocation messages
+    /// Creates header for method invocation messages (`msg_type = 2`).
     pub fn method_invocation() -> Self {
         Self {
             msg_type: 2,
             ..Default::default()
         }
+    }
+
+    /// Creates header for DTX return-value reply messages (`msg_type = 3`).
+    pub fn return_value() -> Self {
+        Self {
+            msg_type: 3,
+            ..Default::default()
+        }
+    }
+
+    /// Overrides the wire DTX message type byte (0=ACK, 2=invocation, 3=return value, …).
+    pub fn with_msg_type(mut self, msg_type: u8) -> Self {
+        self.msg_type = msg_type;
+        self
+    }
+
+    /// Returns the wire DTX message type byte.
+    pub fn msg_type(&self) -> u8 {
+        self.msg_type
     }
 }
 
@@ -910,5 +929,16 @@ mod tests {
         let mut bad_modern = vec![0xF0, 0x01, 0x00, 0x00, 0, 0, 0, 0];
         bad_modern.extend_from_slice(&u64::MAX.to_le_bytes());
         assert!(Aux::from_bytes(bad_modern).is_err());
+    }
+
+    #[test]
+    fn payload_header_return_value_and_with_msg_type_serialize_type_byte() {
+        let rv = PayloadHeader::return_value();
+        assert_eq!(rv.msg_type(), 3);
+        assert_eq!(rv.serialize()[0], 3);
+
+        let custom = PayloadHeader::new().with_msg_type(5);
+        assert_eq!(custom.msg_type(), 5);
+        assert_eq!(custom.serialize()[0], 5);
     }
 }

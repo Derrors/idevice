@@ -276,8 +276,10 @@ impl TlsConfigKey {
     }
 }
 
-fn tls_config_cache() -> &'static Mutex<VecDeque<(TlsConfigKey, Arc<ClientConfig>)>> {
-    static CACHE: OnceLock<Mutex<VecDeque<(TlsConfigKey, Arc<ClientConfig>)>>> = OnceLock::new();
+type TlsConfigCache = Mutex<VecDeque<(TlsConfigKey, Arc<ClientConfig>)>>;
+
+fn tls_config_cache() -> &'static TlsConfigCache {
+    static CACHE: OnceLock<TlsConfigCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_TLS_CONFIGS)))
 }
 

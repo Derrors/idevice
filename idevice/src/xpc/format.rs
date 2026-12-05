@@ -128,7 +128,9 @@ pub enum XPCObject {
 impl From<plist::Value> for XPCObject {
     fn from(value: plist::Value) -> Self {
         match value {
-            plist::Value::Array(v) => XPCObject::Array(v.into_iter().map(XPCObject::from).collect()),
+            plist::Value::Array(v) => {
+                XPCObject::Array(v.into_iter().map(XPCObject::from).collect())
+            }
             plist::Value::Dictionary(v) => {
                 let mut dict = Dictionary::with_capacity(v.len());
                 for (k, v) in v.into_iter() {
@@ -206,9 +208,7 @@ impl XPCObject {
             Self::Date(d) => plist::Value::Date(plist::Date::from(d)),
             Self::String(v) => plist::Value::String(v),
             Self::Data(v) => plist::Value::Data(v),
-            Self::Array(v) => {
-                plist::Value::Array(v.into_iter().map(Self::into_plist).collect())
-            }
+            Self::Array(v) => plist::Value::Array(v.into_iter().map(Self::into_plist).collect()),
             Self::Dictionary(v) => {
                 let mut dict = plist::Dictionary::new();
                 for (k, v) in v.into_iter() {
@@ -343,10 +343,7 @@ impl XPCObject {
             .saturating_sub(cursor.position() as usize)
     }
 
-    fn decode_object(
-        mut cursor: &mut Cursor<&[u8]>,
-        depth: usize,
-    ) -> Result<Self, IdeviceError> {
+    fn decode_object(mut cursor: &mut Cursor<&[u8]>, depth: usize) -> Result<Self, IdeviceError> {
         if depth > MAX_XPC_DEPTH {
             return Err(XpcError::MalformedXpc.into());
         }
