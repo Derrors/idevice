@@ -44,9 +44,12 @@ futures = { version = "0.3", optional = true }
 async-stream = { version = "0.3.6", optional = true }
 
 sha2 = { version = "0.10", optional = true, features = ["oid"] }
+sha2_011 = { package = "sha2", version = "0.11.3", optional = true, features = [
+  "oid",
+] }
 
-rsa = { version = "0.9", optional = true, features = ["sha2"] }
-x509-cert = { version = "0.2", optional = true, features = [
+rsa = { version = "0.10", optional = true, features = ["pkcs1v15"] }
+x509-cert = { version = "0.3", optional = true, features = [
   "builder",
   "pem",
 ], default-features = false }
@@ -190,7 +193,7 @@ location_simulation = []
 pair = [
   "chrono/default",
   "tokio/time",
-  "dep:sha2",
+  "dep:sha2_011",
   "dep:rsa",
   "dep:x509-cert",
   "dep:web-time",
@@ -227,7 +230,6 @@ remote_pairing = [
   "dep:hmac",
   "dep:sha1",
   "dep:sha2",
-  "dep:rsa",
 ]
 restore = [
   "tss",

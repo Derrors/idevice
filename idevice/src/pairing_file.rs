@@ -21,7 +21,7 @@ use tracing::warn;
 /// Contains all cryptographic materials and identifiers needed for secure communication
 /// with an iOS device, including certificates, private keys, and device identifiers.
 #[cfg(feature = "rustls")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PairingFile {
     /// Device's certificate in DER format
     pub device_certificate: CertificateDer<'static>,
@@ -45,8 +45,29 @@ pub struct PairingFile {
     pub udid: Option<String>,
 }
 
+#[cfg(feature = "rustls")]
+impl std::fmt::Debug for PairingFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingFile")
+            .field("device_certificate_len", &self.device_certificate.len())
+            .field("host_private_key", &"<redacted>")
+            .field("host_certificate_len", &self.host_certificate.len())
+            .field("root_private_key", &"<redacted>")
+            .field("root_certificate_len", &self.root_certificate.len())
+            .field("system_buid", &self.system_buid)
+            .field("host_id", &self.host_id)
+            .field(
+                "escrow_bag",
+                &self.escrow_bag.as_ref().map(|_| "<redacted>"),
+            )
+            .field("wifi_mac_address", &self.wifi_mac_address)
+            .field("udid", &self.udid)
+            .finish()
+    }
+}
+
 #[cfg(all(feature = "openssl", not(feature = "rustls")))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PairingFile {
     pub device_certificate: X509,
     pub host_private_key: PKey<Private>,
@@ -60,8 +81,29 @@ pub struct PairingFile {
     pub udid: Option<String>,
 }
 
+#[cfg(all(feature = "openssl", not(feature = "rustls")))]
+impl std::fmt::Debug for PairingFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingFile")
+            .field("device_certificate", &self.device_certificate)
+            .field("host_private_key", &"<redacted>")
+            .field("host_certificate", &self.host_certificate)
+            .field("root_private_key", &"<redacted>")
+            .field("root_certificate", &self.root_certificate)
+            .field("system_buid", &self.system_buid)
+            .field("host_id", &self.host_id)
+            .field(
+                "escrow_bag",
+                &self.escrow_bag.as_ref().map(|_| "<redacted>"),
+            )
+            .field("wifi_mac_address", &self.wifi_mac_address)
+            .field("udid", &self.udid)
+            .finish()
+    }
+}
+
 /// Internal representation of a pairing file for serialization/deserialization
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 struct RawPairingFile {
     device_certificate: Data,
@@ -78,6 +120,35 @@ struct RawPairingFile {
     wifi_mac_address: String,
     #[serde(rename = "UDID")]
     udid: Option<String>,
+}
+
+impl std::fmt::Debug for RawPairingFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawPairingFile")
+            .field(
+                "device_certificate_len",
+                &self.device_certificate.as_ref().len(),
+            )
+            .field("host_private_key", &"<redacted>")
+            .field(
+                "host_certificate_len",
+                &self.host_certificate.as_ref().len(),
+            )
+            .field("root_private_key", &"<redacted>")
+            .field(
+                "root_certificate_len",
+                &self.root_certificate.as_ref().len(),
+            )
+            .field("system_buid", &self.system_buid)
+            .field("host_id", &self.host_id)
+            .field(
+                "escrow_bag",
+                &self.escrow_bag.as_ref().map(|_| "<redacted>"),
+            )
+            .field("wifi_mac_address", &self.wifi_mac_address)
+            .field("udid", &self.udid)
+            .finish()
+    }
 }
 
 impl PairingFile {
@@ -360,5 +431,42 @@ fn is_base64(data: &[u8]) -> bool {
         })
     } else {
         false
+    }
+}
+
+#[cfg(all(test, feature = "rustls"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_file_debug_redacts_secrets() {
+        let secret_host = b"SUPER_SECRET_HOST_KEY_BYTES".to_vec();
+        let secret_root = b"SUPER_SECRET_ROOT_KEY_BYTES".to_vec();
+        let secret_escrow = b"SUPER_SECRET_ESCROW_BAG".to_vec();
+
+        let pf = PairingFile {
+            device_certificate: CertificateDer::from(vec![1, 2, 3]),
+            host_private_key: secret_host.clone(),
+            host_certificate: CertificateDer::from(vec![4, 5, 6]),
+            root_private_key: secret_root.clone(),
+            root_certificate: CertificateDer::from(vec![7, 8, 9]),
+            system_buid: "SYS-BUID".into(),
+            host_id: "HOST-ID".into(),
+            escrow_bag: Some(secret_escrow.clone()),
+            wifi_mac_address: "aa:bb:cc:dd:ee:ff".into(),
+            udid: Some("UDID-123".into()),
+        };
+
+        let dbg = format!("{pf:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("HOST-ID"));
+        assert!(!dbg.contains(&format!("{secret_host:?}")));
+        assert!(!dbg.contains(&format!("{secret_root:?}")));
+        assert!(!dbg.contains(&format!("{secret_escrow:?}")));
+
+        let raw: RawPairingFile = pf.into();
+        let raw_dbg = format!("{raw:?}");
+        assert!(raw_dbg.contains("<redacted>"));
+        assert!(!raw_dbg.contains("SUPER_SECRET"));
     }
 }
