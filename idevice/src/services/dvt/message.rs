@@ -206,7 +206,14 @@ impl Aux {
                     let _flags = Self::read_u32(&mut cursor)?;
                     let body_len = Self::read_u64(&mut cursor)?;
                     let pos = cursor.position() as usize;
-                    let end = pos + body_len as usize;
+                    let end = usize::try_from(body_len)
+                        .ok()
+                        .and_then(|n| pos.checked_add(n))
+                        .ok_or_else(|| {
+                            IdeviceError::UnexpectedResponse(
+                                "DVT aux PrimitiveDictionary length overflow".into(),
+                            )
+                        })?;
                     if end > bytes.len() {
                         return Err(IdeviceError::NotEnoughBytes(bytes.len(), end));
                     }
@@ -246,6 +253,13 @@ impl Aux {
     }
 
     fn read_exact_vec(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<Vec<u8>, IdeviceError> {
+        let remaining = cursor
+            .get_ref()
+            .len()
+            .saturating_sub(cursor.position() as usize);
+        if len > remaining {
+            return Err(IdeviceError::NotEnoughBytes(remaining, len));
+        }
         let mut buf = vec![0u8; len];
         Read::read_exact(cursor, &mut buf)?;
         Ok(buf)
@@ -303,7 +317,9 @@ impl Aux {
         let _type_and_flags = Self::read_u32(&mut cursor)?;
         let _unknown_flags = Self::read_u32(&mut cursor)?;
         let body_len = Self::read_u64(&mut cursor)?;
-        let body_end = 16u64 + body_len;
+        let body_end = 16u64.checked_add(body_len).ok_or_else(|| {
+            IdeviceError::UnexpectedResponse("DVT aux body_len overflow".into())
+        })?;
         if body_end > bytes.len() as u64 {
             return Err(IdeviceError::NotEnoughBytes(bytes.len(), body_end as usize));
         }
@@ -583,9 +599,19 @@ impl Message {
     /// # Errors
     /// * Various IdeviceError variants for IO and parsing failures
     pub async fn from_reader<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, IdeviceError> {
+        const MAX_DVT_FRAGMENTS: usize = 4096;
+        const MAX_DVT_MESSAGE_LEN: usize = 64 * 1024 * 1024;
+
         let mut packet_data: Vec<u8> = Vec::new();
+        let mut fragments_seen: usize = 0;
         // loop for deal with multiple fragments
         let mheader = loop {
+            fragments_seen += 1;
+            if fragments_seen > MAX_DVT_FRAGMENTS {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "DVT message exceeded maximum fragment count ({MAX_DVT_FRAGMENTS})"
+                )));
+            }
             let mut buf = [0u8; 32];
             reader.read_exact(&mut buf).await?;
             let header = MessageHeader {
@@ -608,19 +634,39 @@ impl Message {
                 },
                 expects_reply: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) == 1,
             };
+            if header.fragment_count == 0 || header.fragment_id >= header.fragment_count {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "invalid DVT fragment metadata: id={} count={}",
+                    header.fragment_id, header.fragment_count
+                )));
+            }
             if header.fragment_count > 1 && header.fragment_id == 0 {
                 // when reading multiple message fragments, the first fragment contains only a message header.
                 continue;
             }
-            let mut buf = vec![0u8; header.length as usize];
+            let frag_len = header.length as usize;
+            let new_total = packet_data
+                .len()
+                .checked_add(frag_len)
+                .filter(|&n| n <= MAX_DVT_MESSAGE_LEN)
+                .ok_or_else(|| {
+                    IdeviceError::UnexpectedResponse(format!(
+                        "DVT message size exceeds maximum ({MAX_DVT_MESSAGE_LEN} bytes)"
+                    ))
+                })?;
+            packet_data.reserve(frag_len);
+            let mut buf = vec![0u8; frag_len];
             reader.read_exact(&mut buf).await?;
-            packet_data.extend(buf);
+            packet_data.extend_from_slice(&buf);
+            debug_assert_eq!(packet_data.len(), new_total);
             if header.fragment_id == header.fragment_count - 1 {
                 break header;
             }
         };
         // read the payload header
-        let buf = &packet_data[0..16];
+        let Some(buf) = packet_data.get(0..16) else {
+            return Err(IdeviceError::NotEnoughBytes(packet_data.len(), 16));
+        };
         let pheader = PayloadHeader {
             msg_type: buf[0],
             flags_a: buf[1],
@@ -630,27 +676,43 @@ impl Message {
             total_length: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
             flags: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
         };
+        let aux_end = 16usize
+            .checked_add(pheader.aux_length as usize)
+            .ok_or_else(|| IdeviceError::UnexpectedResponse("DVT aux_length overflow".into()))?;
         let aux = if pheader.aux_length > 0 {
-            let buf = packet_data[16..(16 + pheader.aux_length as usize)].to_vec();
-            Some(Aux::from_bytes(buf)?)
+            let aux_slice = packet_data
+                .get(16..aux_end)
+                .ok_or(IdeviceError::NotEnoughBytes(packet_data.len(), aux_end))?;
+            Some(Aux::from_bytes(aux_slice.to_vec())?)
         } else {
             None
         };
         // read the data
-        let need_len = (pheader.total_length - pheader.aux_length) as usize;
-        let buf = packet_data
-            [(pheader.aux_length + 16) as usize..pheader.aux_length as usize + 16 + need_len]
-            .to_vec();
-        let raw_data = if buf.is_empty() {
+        let need_len = pheader
+            .total_length
+            .checked_sub(pheader.aux_length)
+            .ok_or_else(|| {
+                IdeviceError::UnexpectedResponse(format!(
+                    "DVT total_length ({}) < aux_length ({})",
+                    pheader.total_length, pheader.aux_length
+                ))
+            })? as usize;
+        let data_end = aux_end
+            .checked_add(need_len)
+            .ok_or_else(|| IdeviceError::UnexpectedResponse("DVT data length overflow".into()))?;
+        let data_slice = packet_data
+            .get(aux_end..data_end)
+            .ok_or(IdeviceError::NotEnoughBytes(packet_data.len(), data_end))?;
+        let raw_data = if data_slice.is_empty() {
             None
         } else {
-            Some(buf.clone())
+            Some(data_slice.to_vec())
         };
-        let data = if buf.is_empty() {
+        let data = if data_slice.is_empty() {
             None
         } else {
             Some(
-                ns_keyed_archive::decode::from_bytes(&buf)
+                ns_keyed_archive::decode::from_bytes(data_slice)
                     .map_err(super::errors::DvtError::from)?,
             )
         };
@@ -806,5 +868,47 @@ impl std::fmt::Debug for Message {
             .field("aux", &self.aux)
             .field("data", &self.data.as_ref().map(pretty_print_plist))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dvt_from_reader_rejects_malformed_headers_without_panicking() {
+        // 1) fragment_count == 0 must not underflow `fragment_count - 1`.
+        let mut hdr = MessageHeader::new(0, 0, 1, 0, 0, false);
+        hdr.length = 16;
+        let bytes = hdr.serialize();
+        assert!(Message::from_reader(&mut &bytes[..]).await.is_err());
+
+        // 2) Short payload (< 16 bytes for PayloadHeader) must not panic on slice.
+        let mut hdr = MessageHeader::new(0, 1, 1, 0, 0, false);
+        hdr.length = 4;
+        let mut bytes = hdr.serialize();
+        bytes.extend_from_slice(&[0u8; 4]);
+        assert!(Message::from_reader(&mut &bytes[..]).await.is_err());
+
+        // 3) total_length < aux_length must not underflow.
+        let mut hdr = MessageHeader::new(0, 1, 1, 0, 0, false);
+        hdr.length = 16;
+        let mut ph = PayloadHeader::new();
+        ph.aux_length = 8;
+        ph.total_length = 4;
+        let mut bytes = hdr.serialize();
+        bytes.extend_from_slice(&ph.serialize());
+        assert!(Message::from_reader(&mut &bytes[..]).await.is_err());
+
+        // 4) Aux::from_bytes claiming 2 GiB string length must fail before allocating.
+        let mut bad_aux = vec![0u8; 16]; // legacy header
+        bad_aux.extend_from_slice(&0x01_u32.to_le_bytes()); // String
+        bad_aux.extend_from_slice(&0x8000_0000_u32.to_le_bytes()); // 2 GiB
+        assert!(Aux::from_bytes(bad_aux).is_err());
+
+        // 5) Modern Aux::from_bytes with body_len = u64::MAX must not overflow.
+        let mut bad_modern = vec![0xF0, 0x01, 0x00, 0x00, 0, 0, 0, 0];
+        bad_modern.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Aux::from_bytes(bad_modern).is_err());
     }
 }

@@ -23,8 +23,42 @@ pub struct AfcPacket {
     pub payload: Vec<u8>,
 }
 
+/// Maximum AFC packet length (`entire_len`) accepted from a peer (64 MiB).
+const MAX_AFC_PACKET_LEN: u64 = 64 * 1024 * 1024;
+
 impl AfcPacketHeader {
     pub const LEN: u64 = 40;
+
+    /// Validate length invariants on a parsed header and return
+    /// `(header_payload_size, payload_size)` without risking underflow or
+    /// unbounded allocations.
+    pub(crate) fn validated_body_sizes(&self) -> Result<(usize, usize), IdeviceError> {
+        if self.entire_len > MAX_AFC_PACKET_LEN {
+            return Err(IdeviceError::UnexpectedResponse(format!(
+                "AFC entire_len ({}) exceeds maximum ({MAX_AFC_PACKET_LEN})",
+                self.entire_len
+            )));
+        }
+        let header_payload_size = self.header_payload_len.checked_sub(Self::LEN).ok_or_else(
+            || {
+                IdeviceError::UnexpectedResponse(format!(
+                    "AFC header_payload_len ({}) < header size ({})",
+                    self.header_payload_len,
+                    Self::LEN
+                ))
+            },
+        )?;
+        let payload_size = self
+            .entire_len
+            .checked_sub(self.header_payload_len)
+            .ok_or_else(|| {
+                IdeviceError::UnexpectedResponse(format!(
+                    "AFC entire_len ({}) < header_payload_len ({})",
+                    self.entire_len, self.header_payload_len
+                ))
+            })?;
+        Ok((header_payload_size as usize, payload_size as usize))
+    }
 
     pub fn serialize(&self) -> Vec<u8> {
         let mut res = Vec::with_capacity(Self::LEN as usize);
@@ -74,16 +108,13 @@ impl AfcPacket {
     pub async fn read(reader: &mut Idevice) -> Result<Self, IdeviceError> {
         let header = AfcPacketHeader::read(reader).await?;
         debug!("afc header: {header:?}");
-        let header_payload = reader
-            .read_raw((header.header_payload_len - AfcPacketHeader::LEN) as usize)
-            .await?;
+        let (header_payload_size, payload_size) = header.validated_body_sizes()?;
+        let header_payload = reader.read_raw(header_payload_size).await?;
 
-        let payload = if header.header_payload_len == header.entire_len {
+        let payload = if payload_size == 0 {
             Vec::new() // no payload
         } else {
-            reader
-                .read_raw((header.entire_len - header.header_payload_len) as usize)
-                .await?
+            reader.read_raw(payload_size).await?
         };
 
         let res = Self {
@@ -93,5 +124,28 @@ impl AfcPacket {
         };
         debug!("Recv afc: {res:?}");
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(entire_len: u64, header_payload_len: u64) -> AfcPacketHeader {
+        AfcPacketHeader {
+            magic: super::super::MAGIC,
+            entire_len,
+            header_payload_len,
+            packet_num: 1,
+            operation: AfcOpcode::Status,
+        }
+    }
+
+    #[test]
+    fn afc_header_rejects_underflow_and_oversized_lengths() {
+        assert!(header(40, 39).validated_body_sizes().is_err());
+        assert!(header(40, 41).validated_body_sizes().is_err());
+        assert!(header(u64::MAX, 40).validated_body_sizes().is_err());
+        assert_eq!(header(100, 48).validated_body_sizes().unwrap(), (8, 52));
     }
 }

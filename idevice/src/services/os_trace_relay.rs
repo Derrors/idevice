@@ -226,6 +226,8 @@ impl OsTraceRelayReceiver {
     /// # Errors
     /// UnexpectedResponse if the service sends an EOF
     pub async fn next(&mut self) -> Result<OsTraceLog, IdeviceError> {
+        const MAX_OS_TRACE_PACKET_LEN: u32 = 4 * 1024 * 1024;
+
         // Read 0x02, at the beginning of each packet
         if self.inner.idevice.read_raw(1).await?[0] != 0x02 {
             return Err(IdeviceError::UnexpectedResponse(
@@ -236,137 +238,147 @@ impl OsTraceRelayReceiver {
         // Read the len of the packet
         let pl = self.inner.idevice.read_raw(4).await?;
         let packet_length = u32::from_le_bytes([pl[0], pl[1], pl[2], pl[3]]);
-
-        let packet = self.inner.idevice.read_raw(packet_length as usize).await?;
-        if packet.len() < ENTRY_HEADER_LEN {
-            return Err(IdeviceError::UnexpectedResponse(
-                "log packet shorter than the fixed entry header".into(),
-            ));
+        if packet_length > MAX_OS_TRACE_PACKET_LEN {
+            return Err(IdeviceError::UnexpectedResponse(format!(
+                "os_trace_relay packet length ({packet_length}) exceeds maximum ({MAX_OS_TRACE_PACKET_LEN})"
+            )));
         }
 
-        // 9 bytes of padding
-        let packet = &packet[9..];
-
-        // Parse PID (4 bytes)
-        let pid = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
-        let packet = &packet[4..];
-
-        // The next 42 bytes hold the procid, then the process' main executable
-        // UUID at +8. The rest is unidentified.
-        let procid = read_u64(packet, 0);
-        let process_image_uuid = read_uuid(packet, 8);
-        let packet = &packet[42..];
-
-        // Parse timestamp (seconds + microseconds)
-        let seconds = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
-        let packet = &packet[8..]; // skip 4 bytes padding after seconds
-        let microseconds = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
-        let packet = &packet[4..];
-
-        // Skip 1 byte padding
-        let packet = &packet[1..];
-
-        // Parse log level
-        let log_level = packet[0];
-        let log_level: LogLevel = log_level.try_into()?;
-        let packet = &packet[1..];
-
-        // The next 38 bytes hold the raw mach timestamp at +4, the emitting
-        // thread's ID at +14, and the sender image's UUID at +22.
-        let mach_timestamp = read_u64(packet, 4);
-        let thread_id = read_u64(packet, 14);
-        let image_uuid = read_uuid(packet, 22);
-        let packet = &packet[38..];
-
-        // Parse string sizes
-        let image_name_size = u16::from_le_bytes([packet[0], packet[1]]) as usize;
-        let packet = &packet[2..];
-        let message_size = u16::from_le_bytes([packet[0], packet[1]]) as usize;
-        let packet = &packet[2..];
-
-        // Skip 2 bytes, then the sender image offset
-        let packet = &packet[2..];
-        let image_offset = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
-        let packet = &packet[4..];
-
-        // Parse subsystem and category sizes
-        let subsystem_size =
-            u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
-        let packet = &packet[4..];
-        let category_size =
-            u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
-        let packet = &packet[4..];
-
-        // Skip 4 bytes
-        let packet = &packet[4..];
-
-        // Parse filename (null-terminated string)
-        let filename_end =
-            packet
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or(IdeviceError::UnexpectedResponse(
-                    "filename not null-terminated in log packet".into(),
-                ))?;
-        let filename = String::from_utf8_lossy(&packet[..filename_end]).into_owned();
-        let packet = &packet[filename_end + 1..];
-
-        // Parse image name
-        let image_name_bytes = &packet[..image_name_size];
-        let image_name =
-            String::from_utf8_lossy(&image_name_bytes[..image_name_bytes.len() - 1]).into_owned();
-        let packet = &packet[image_name_size..];
-
-        // Parse message
-        let message_bytes = &packet[..message_size];
-        let message =
-            String::from_utf8_lossy(&message_bytes[..message_bytes.len() - 1]).into_owned();
-        let packet = &packet[message_size..];
-
-        // Parse label if subsystem and category exist
-        let label = if subsystem_size > 0 && category_size > 0 && !packet.is_empty() {
-            let subsystem_bytes = &packet[..subsystem_size];
-            let subsystem =
-                String::from_utf8_lossy(&subsystem_bytes[..subsystem_bytes.len() - 1]).into_owned();
-            let packet = &packet[subsystem_size..];
-
-            let category_bytes = &packet[..category_size];
-            let category =
-                String::from_utf8_lossy(&category_bytes[..category_bytes.len() - 1]).into_owned();
-
-            Some(SyslogLabel {
-                subsystem,
-                category,
-            })
-        } else {
-            None
-        };
-
-        let timestamp = match DateTime::from_timestamp(seconds as i64, microseconds) {
-            Some(t) => t.naive_local(),
-            None => {
-                return Err(IdeviceError::UnexpectedResponse(
-                    "invalid timestamp in log packet".into(),
-                ));
-            }
-        };
-
-        Ok(OsTraceLog {
-            pid,
-            timestamp,
-            level: log_level,
-            image_name,
-            filename,
-            message,
-            label,
-            procid,
-            thread_id,
-            image_offset,
-            image_uuid,
-            process_image_uuid,
-            mach_timestamp,
-        })
+        let packet = self.inner.idevice.read_raw(packet_length as usize).await?;
+        parse_log_packet(&packet)
     }
+}
+
+/// Parses a single binary `os_trace_relay` entry payload (after the leading
+/// `0x02` tag and 4-byte length prefix).
+fn parse_log_packet(packet: &[u8]) -> Result<OsTraceLog, IdeviceError> {
+    if packet.len() < ENTRY_HEADER_LEN {
+        return Err(IdeviceError::UnexpectedResponse(
+            "log packet shorter than the fixed entry header".into(),
+        ));
+    }
+
+    // 9 bytes of padding
+    let packet = &packet[9..];
+
+    // Parse PID (4 bytes)
+    let pid = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let packet = &packet[4..];
+
+    // The next 42 bytes hold the procid, then the process' main executable
+    // UUID at +8. The rest is unidentified.
+    let procid = read_u64(packet, 0);
+    let process_image_uuid = read_uuid(packet, 8);
+    let packet = &packet[42..];
+
+    // Parse timestamp (seconds + microseconds)
+    let seconds = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let packet = &packet[8..]; // skip 4 bytes padding after seconds
+    let microseconds = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let packet = &packet[4..];
+
+    // Skip 1 byte padding
+    let packet = &packet[1..];
+
+    // Parse log level
+    let log_level = packet[0];
+    let log_level: LogLevel = log_level.try_into()?;
+    let packet = &packet[1..];
+
+    // The next 38 bytes hold the raw mach timestamp at +4, the emitting
+    // thread's ID at +14, and the sender image's UUID at +22.
+    let mach_timestamp = read_u64(packet, 4);
+    let thread_id = read_u64(packet, 14);
+    let image_uuid = read_uuid(packet, 22);
+    let packet = &packet[38..];
+
+    // Parse string sizes
+    let image_name_size = u16::from_le_bytes([packet[0], packet[1]]) as usize;
+    let packet = &packet[2..];
+    let message_size = u16::from_le_bytes([packet[0], packet[1]]) as usize;
+    let packet = &packet[2..];
+
+    // Skip 2 bytes, then the sender image offset
+    let packet = &packet[2..];
+    let image_offset = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    let packet = &packet[4..];
+
+    // Parse subsystem and category sizes
+    let subsystem_size = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+    let packet = &packet[4..];
+    let category_size = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+    let packet = &packet[4..];
+
+    // Skip 4 bytes
+    let mut packet = &packet[4..];
+
+    // Parse filename (null-terminated string)
+    let filename_end =
+        packet
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(IdeviceError::UnexpectedResponse(
+                "filename not null-terminated in log packet".into(),
+            ))?;
+    let filename = String::from_utf8_lossy(&packet[..filename_end]).into_owned();
+    packet = &packet[filename_end + 1..];
+
+    // Parse length-prefixed NUL-terminated fields safely (no unchecked slice / -1 underflow).
+    let image_name = take_cstr(&mut packet, image_name_size, "image_name")?;
+    let message = take_cstr(&mut packet, message_size, "message")?;
+
+    // Parse label if subsystem and category exist
+    let label = if subsystem_size > 0 && category_size > 0 && !packet.is_empty() {
+        let subsystem = take_cstr(&mut packet, subsystem_size, "subsystem")?;
+        let category = take_cstr(&mut packet, category_size, "category")?;
+
+        Some(SyslogLabel {
+            subsystem,
+            category,
+        })
+    } else {
+        None
+    };
+
+    let timestamp = match DateTime::from_timestamp(seconds as i64, microseconds) {
+        Some(t) => t.naive_local(),
+        None => {
+            return Err(IdeviceError::UnexpectedResponse(
+                "invalid timestamp in log packet".into(),
+            ));
+        }
+    };
+
+    Ok(OsTraceLog {
+        pid,
+        timestamp,
+        level: log_level,
+        image_name,
+        filename,
+        message,
+        label,
+        procid,
+        thread_id,
+        image_offset,
+        image_uuid,
+        process_image_uuid,
+        mach_timestamp,
+    })
+}
+
+/// Consumes `size` bytes from `buf` and returns a lossy UTF-8 string with any
+/// trailing NUL byte stripped. Rejects truncated fields without panicking.
+fn take_cstr(buf: &mut &[u8], size: usize, field: &str) -> Result<String, IdeviceError> {
+    if size > buf.len() {
+        return Err(IdeviceError::UnexpectedResponse(format!(
+            "os_trace_relay {field} size ({size}) exceeds remaining packet ({} bytes)",
+            buf.len()
+        )));
+    }
+    let (raw, rest) = buf.split_at(size);
+    *buf = rest;
+    let trimmed = raw.strip_suffix(b"\0").unwrap_or(raw);
+    Ok(String::from_utf8_lossy(trimmed).into_owned())
 }
 
 impl TryFrom<u8> for LogLevel {
@@ -418,4 +430,26 @@ fn read_uuid(buf: &[u8], offset: usize) -> uuid::Uuid {
     let mut b = [0u8; 16];
     b.copy_from_slice(&buf[offset..offset + 16]);
     uuid::Uuid::from_bytes(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_log_packet_handles_zero_len_and_rejects_truncated_fields() {
+        // Build a valid minimal packet with 0-length image_name and message (no -1 underflow).
+        let mut pkt = vec![0u8; ENTRY_HEADER_LEN];
+        pkt.extend_from_slice(b"app\0");
+        let parsed = parse_log_packet(&pkt).unwrap();
+        assert_eq!(parsed.filename, "app");
+        assert_eq!(parsed.image_name, "");
+        assert_eq!(parsed.message, "");
+
+        // Claim image_name_size = 500 when 0 bytes follow filename -> Err, not panic.
+        let mut bad = vec![0u8; ENTRY_HEADER_LEN];
+        bad[107..109].copy_from_slice(&500u16.to_le_bytes());
+        bad.extend_from_slice(b"app\0");
+        assert!(parse_log_packet(&bad).is_err());
+    }
 }

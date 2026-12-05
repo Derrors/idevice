@@ -81,13 +81,22 @@ impl HevcDepacketizer {
         self.reorder.insert(seq, (timestamp, payload.to_vec()));
         self.drain_in_order();
 
-        // If we're stalled waiting on a lost packet, skip the gap.
+        // If we're stalled waiting on a lost packet, skip the gap to the
+        // earliest buffered packet in modular 16-bit sequence order (RFC 1982),
+        // NOT the numeric minimum key (which wraps around 65535 -> 0).
         if self.reorder.len() > MAX_REORDER_BUFFER
-            && let Some((&lowest, _)) = self.reorder.iter().next()
+            && let Some(next) = self.next_seq
+            && let Some(earliest) = self
+                .reorder
+                .keys()
+                .copied()
+                .min_by_key(|&k| k.wrapping_sub(next))
         {
             // A lost packet breaks any in-flight fragment.
             self.reset_fu();
-            self.next_seq = Some(lowest);
+            self.next_seq = Some(earliest);
+            // Prune any stale entries now behind the jumped cursor.
+            self.reorder.retain(|&k, _| !seq_less_than(k, earliest));
             self.drain_in_order();
         }
     }
@@ -267,4 +276,41 @@ impl HevcDepacketizer {
 fn seq_less_than(a: u16, b: u16) -> bool {
     let diff = b.wrapping_sub(a);
     diff != 0 && diff < 0x8000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_skip_preserves_order_across_u16_wraparound() {
+        let mut dep = HevcDepacketizer::new();
+        // Start right before 16-bit wraparound (seq 65530 delivered, 65531 lost).
+        // Use single-NAL payloads with distinct payload bytes (type=1, non-IRAP VCL).
+        dep.push(65530, 1000, &[0x02, 0x01, 0xAA]);
+        assert!(!dep.take_output().is_empty());
+
+        // Push 65532..=65535 and then 0..=126 (131 buffered packets > MAX_REORDER_BUFFER 128).
+        for offset in 2u16..=(MAX_REORDER_BUFFER as u16 + 3) {
+            let seq = 65530u16.wrapping_add(offset);
+            let marker = (offset & 0xFF) as u8;
+            dep.push(seq, 1000, &[0x02, 0x01, marker]);
+        }
+
+        // Gap skip must jump to 65532 (NOT numeric min 0!), draining all 130
+        // buffered packets in wraparound order and leaving `reorder` empty.
+        assert!(
+            dep.reorder.is_empty(),
+            "stale entries left in reorder map after wraparound gap-skip: {}",
+            dep.reorder.len()
+        );
+        let out = dep.take_output();
+        // Each NAL is [0,0,0,1, 0x02,0x01, marker] = 7 bytes.
+        let expected_nals = MAX_REORDER_BUFFER + 2;
+        assert_eq!(out.len(), expected_nals * 7);
+        // First drained NAL must be seq 65532 (offset 2), NOT seq 0 (offset 6).
+        assert_eq!(out[6], 2);
+        // Last drained NAL must be offset (MAX_REORDER_BUFFER + 3).
+        assert_eq!(out[out.len() - 1], (MAX_REORDER_BUFFER + 3) as u8);
+    }
 }

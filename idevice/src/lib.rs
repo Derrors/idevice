@@ -708,6 +708,12 @@ impl Idevice {
                     "oversized StartSession response".into(),
                 ));
             }
+            const MAX_PLIST_LEN: u32 = 64 * 1024 * 1024;
+            if len > MAX_PLIST_LEN {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "oversized plist response ({len} bytes)"
+                )));
+            }
             let mut buf = vec![0; len as usize];
             socket.read_exact(&mut buf).await?;
             let res: plist::Value = plist::from_bytes(&buf)?;
