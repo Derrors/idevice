@@ -250,34 +250,65 @@ impl OsTraceRelayClient {
 }
 
 impl OsTraceRelayReceiver {
-    /// Get the next log from the relay
+    /// Get the next log from the relay.
     ///
-    /// # Returns
-    /// A string containing the log
+    /// Non-log activity entries (such as iOS `os_signpost` packets whose level
+    /// byte is outside the standard `os_log` levels) are skipped cleanly because
+    /// the length-prefixed `0x02` framing keeps the stream in step. Structurally
+    /// unreadable entries are also skipped up to a consecutive cap, while stream
+    /// framing errors (EOF, wrong leading tag, oversized packet) return an error
+    /// immediately.
     ///
     /// # Errors
-    /// UnexpectedResponse if the service sends an EOF
+    /// Returns an error if the connection drops, framing is out of step, or
+    /// too many consecutive entries are structurally malformed.
     pub async fn next(&mut self) -> Result<OsTraceLog, IdeviceError> {
         const MAX_OS_TRACE_PACKET_LEN: u32 = 4 * 1024 * 1024;
+        const MAX_CONSECUTIVE_MALFORMED: usize = 64;
 
-        // Read 0x02, at the beginning of each packet
-        if self.inner.idevice.read_raw(1).await?[0] != 0x02 {
-            return Err(IdeviceError::UnexpectedResponse(
-                "expected leading byte 0x02 at start of log packet".into(),
-            ));
+        let mut malformed = 0usize;
+        loop {
+            // Read 0x02, at the beginning of each packet
+            if self.inner.idevice.read_raw(1).await?[0] != 0x02 {
+                return Err(IdeviceError::UnexpectedResponse(
+                    "expected leading byte 0x02 at start of log packet".into(),
+                ));
+            }
+
+            // Read the len of the packet
+            let pl = self.inner.idevice.read_raw(4).await?;
+            let packet_length = u32::from_le_bytes([pl[0], pl[1], pl[2], pl[3]]);
+            if packet_length > MAX_OS_TRACE_PACKET_LEN {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "os_trace_relay packet length ({packet_length}) exceeds maximum ({MAX_OS_TRACE_PACKET_LEN})"
+                )));
+            }
+
+            let packet = self.inner.idevice.read_raw(packet_length as usize).await?;
+            // Skip legitimate non-log entries (e.g. WebKit/Safari os_signpost bursts)
+            // without counting them as stream corruption.
+            if let Some(&level_byte) = packet.get(68)
+                && packet.len() >= ENTRY_HEADER_LEN
+                && LogLevel::try_from(level_byte).is_err()
+            {
+                tracing::trace!(
+                    "os_trace_relay: skipped non-log entry (level=0x{level_byte:02x}, {packet_length} bytes)"
+                );
+                continue;
+            }
+            match parse_log_packet(&packet) {
+                Ok(log) => return Ok(log),
+                Err(e) => {
+                    malformed += 1;
+                    tracing::debug!(
+                        "os_trace_relay: skipped malformed entry ({packet_length} bytes, {malformed}/{MAX_CONSECUTIVE_MALFORMED}): {e}"
+                    );
+                    if malformed >= MAX_CONSECUTIVE_MALFORMED {
+                        return Err(e);
+                    }
+                }
+            }
         }
-
-        // Read the len of the packet
-        let pl = self.inner.idevice.read_raw(4).await?;
-        let packet_length = u32::from_le_bytes([pl[0], pl[1], pl[2], pl[3]]);
-        if packet_length > MAX_OS_TRACE_PACKET_LEN {
-            return Err(IdeviceError::UnexpectedResponse(format!(
-                "os_trace_relay packet length ({packet_length}) exceeds maximum ({MAX_OS_TRACE_PACKET_LEN})"
-            )));
-        }
-
-        let packet = self.inner.idevice.read_raw(packet_length as usize).await?;
-        parse_log_packet(&packet)
     }
 }
 
@@ -424,9 +455,9 @@ impl TryFrom<u8> for LogLevel {
             0x10 => Self::Error,
             0x11 => Self::Fault,
             _ => {
-                return Err(IdeviceError::UnexpectedResponse(
-                    "unknown log level byte value".into(),
-                ));
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "unknown log level byte value: 0x{value:02x}"
+                )));
             }
         })
     }
@@ -483,5 +514,57 @@ mod tests {
         bad[107..109].copy_from_slice(&500u16.to_le_bytes());
         bad.extend_from_slice(b"app\0");
         assert!(parse_log_packet(&bad).is_err());
+    }
+
+    fn framed_packet(level: u8, filename: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; ENTRY_HEADER_LEN];
+        pkt[68] = level;
+        pkt.extend_from_slice(filename);
+        pkt.push(0);
+        let mut out = Vec::with_capacity(5 + pkt.len());
+        out.push(0x02);
+        out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pkt);
+        out
+    }
+
+    #[tokio::test]
+    async fn receiver_skips_non_log_signposts_and_caps_malformed_bursts() {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut wire = Vec::new();
+        // Even a burst of >64 os_signpost (0x40) entries followed by a valid Notice succeeds.
+        for _ in 0..80 {
+            wire.extend_from_slice(&framed_packet(0x40, b"Safari"));
+        }
+        wire.extend_from_slice(&framed_packet(0x00, b"SpringBoard"));
+        peer_io.write_all(&wire).await.unwrap();
+        drop(peer_io);
+
+        let mut rx = OsTraceRelayReceiver {
+            inner: OsTraceRelayClient {
+                idevice: Idevice::new(Box::new(client_io), "test"),
+            },
+        };
+        let entry = rx.next().await.unwrap();
+        assert_eq!(entry.filename, "SpringBoard");
+        assert_eq!(entry.level, LogLevel::Notice);
+
+        // Sustained run of 64 structurally malformed packets (truncated below ENTRY_HEADER_LEN) still errors.
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let mut bad_burst = Vec::new();
+        for _ in 0..64 {
+            bad_burst.push(0x02);
+            bad_burst.extend_from_slice(&4u32.to_le_bytes());
+            bad_burst.extend_from_slice(&[0u8; 4]);
+        }
+        peer_io.write_all(&bad_burst).await.unwrap();
+        drop(peer_io);
+
+        let mut rx = OsTraceRelayReceiver {
+            inner: OsTraceRelayClient {
+                idevice: Idevice::new(Box::new(client_io), "test"),
+            },
+        };
+        assert!(rx.next().await.is_err());
     }
 }
