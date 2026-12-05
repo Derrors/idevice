@@ -1094,7 +1094,7 @@ pub enum IdeviceError {
     GetProhibited,
     #[error("unknown error `{0}` returned from device")]
     UnknownErrorType(String),
-    #[error("internal error")]
+    #[error("internal error: {0}")]
     InternalError(String),
 
     // 4: Connection/session state errors
@@ -1408,5 +1408,16 @@ impl IdeviceError {
             IdeviceError::Restore(e) => e.sub_code(),
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod error_display_tests {
+    use super::IdeviceError;
+
+    #[test]
+    fn internal_error_display_includes_detail_message() {
+        let err = IdeviceError::InternalError("invalid code signature".into());
+        assert_eq!(err.to_string(), "internal error: invalid code signature");
     }
 }
