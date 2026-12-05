@@ -378,6 +378,28 @@ impl LockdownClient {
         self.start_service_with_escrow(identifier, None).await
     }
 
+    /// Starts `identifier` on this already-authenticated lockdown session,
+    /// connects to the returned port via `provider`, and upgrades the service
+    /// socket to TLS if required.
+    ///
+    /// Callers that already hold an active `LockdownClient` session can use
+    /// this to launch services without paying for a fresh lockdown connection
+    /// and TLS handshake per service.
+    pub async fn start_service_stream(
+        &mut self,
+        provider: &dyn crate::provider::IdeviceProvider,
+        pairing_file: &pairing_file::PairingFile,
+        legacy: bool,
+        identifier: impl Into<String>,
+    ) -> Result<Idevice, IdeviceError> {
+        let (port, ssl) = self.start_service(identifier).await?;
+        let mut idevice = provider.connect(port).await?;
+        if ssl {
+            idevice.start_session(pairing_file, legacy).await?;
+        }
+        Ok(idevice)
+    }
+
     /// Requests to start a service, optionally presenting an escrow keybag so the device unlocks
     /// its data protection for the service session.
     ///
@@ -529,7 +551,11 @@ impl LockdownClient {
             }
         };
 
-        let ca = crate::ca::generate_certificates(&pub_key, None).unwrap();
+        let ca = crate::ca::generate_certificates(&pub_key, None).map_err(|e| {
+            IdeviceError::UnexpectedResponse(format!(
+                "failed to generate pairing certificates: {e}"
+            ))
+        })?;
         let pair_record = crate::plist!(dict {
             "DevicePublicKey": pub_key,
             "DeviceCertificate": ca.dev_cert,

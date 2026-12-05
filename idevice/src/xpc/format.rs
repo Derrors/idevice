@@ -129,28 +129,44 @@ impl From<plist::Value> for XPCObject {
     fn from(value: plist::Value) -> Self {
         match value {
             plist::Value::Array(v) => {
-                XPCObject::Array(v.iter().map(|item| XPCObject::from(item.clone())).collect())
+                XPCObject::Array(v.into_iter().map(XPCObject::from).collect())
             }
             plist::Value::Dictionary(v) => {
-                let mut dict = Dictionary::new();
+                let mut dict = Dictionary::with_capacity(v.len());
                 for (k, v) in v.into_iter() {
-                    dict.insert(k.clone(), XPCObject::from(v));
+                    dict.insert(k, XPCObject::from(v));
                 }
                 XPCObject::Dictionary(dict)
             }
             plist::Value::Boolean(v) => XPCObject::Bool(v),
             plist::Value::Data(v) => XPCObject::Data(v),
-            plist::Value::Date(_) => todo!(),
+            plist::Value::Date(d) => XPCObject::Date(std::time::SystemTime::from(d)),
             plist::Value::Real(f) => XPCObject::Double(f),
-            plist::Value::Integer(v) => XPCObject::Int64(v.as_signed().unwrap()),
+            plist::Value::Integer(v) => {
+                if let Some(i) = v.as_signed() {
+                    XPCObject::Int64(i)
+                } else if let Some(u) = v.as_unsigned() {
+                    XPCObject::UInt64(u)
+                } else {
+                    XPCObject::Int64(0)
+                }
+            }
             plist::Value::String(v) => XPCObject::String(v),
-            plist::Value::Uid(_) => todo!(),
-            _ => todo!(),
+            plist::Value::Uid(u) => XPCObject::UInt64(u.get()),
+            _ => XPCObject::Null,
         }
     }
 }
 
+/// Maximum nesting depth allowed when decoding XPC containers.
+const MAX_XPC_DEPTH: usize = 64;
+
+/// Maximum XPC message body length accepted by [`XPCMessage::decode`].
+const MAX_XPC_MESSAGE_LEN: u64 = 64 * 1024 * 1024;
+
 impl XPCObject {
+    /// Convert by borrowing (clones owned buffers). Prefer [`Self::into_plist`]
+    /// when ownership is available to avoid copying large `Data` payloads.
     pub fn to_plist(&self) -> plist::Value {
         match self {
             Self::Null => plist::Value::String("".into()),
@@ -179,6 +195,36 @@ impl XPCObject {
         }
     }
 
+    /// Consuming conversion to [`plist::Value`], moving `String` and `Data`
+    /// buffers without copying (important for multi-MiB screenshot payloads).
+    pub fn into_plist(self) -> plist::Value {
+        match self {
+            Self::Null => plist::Value::String(String::new()),
+            Self::Bool(v) => plist::Value::Boolean(v),
+            Self::Uuid(uuid) => plist::Value::String(uuid.to_string()),
+            Self::Double(f) => plist::Value::Real(f),
+            Self::UInt64(v) => plist::Value::Integer(v.into()),
+            Self::Int64(v) => plist::Value::Integer(v.into()),
+            Self::Date(d) => plist::Value::Date(plist::Date::from(d)),
+            Self::String(v) => plist::Value::String(v),
+            Self::Data(v) => plist::Value::Data(v),
+            Self::Array(v) => plist::Value::Array(v.into_iter().map(Self::into_plist).collect()),
+            Self::Dictionary(v) => {
+                let mut dict = plist::Dictionary::new();
+                for (k, v) in v.into_iter() {
+                    dict.insert(k, v.into_plist());
+                }
+                plist::Value::Dictionary(dict)
+            }
+            Self::FileTransfer { msg_id, data } => {
+                plist!({
+                    "msg_id": msg_id,
+                    "data": data.into_plist(),
+                })
+            }
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, IdeviceError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&0x42133742_u32.to_le_bytes());
@@ -188,12 +234,13 @@ impl XPCObject {
     }
 
     fn encode_object(&self, buf: &mut Vec<u8>) -> Result<(), IdeviceError> {
+        const ZEROS: [u8; 3] = [0u8; 3];
         match self {
             XPCObject::Null => buf.extend_from_slice(&(XPCType::Null as u32).to_le_bytes()),
             XPCObject::Bool(val) => {
                 buf.extend_from_slice(&(XPCType::Bool as u32).to_le_bytes());
                 buf.push(if *val { 1 } else { 0 });
-                buf.extend_from_slice(&[0].repeat(3));
+                buf.extend_from_slice(&ZEROS);
             }
             XPCObject::Dictionary(dict) => {
                 buf.extend_from_slice(&(XPCType::Dictionary as u32).to_le_bytes());
@@ -203,7 +250,7 @@ impl XPCObject {
                     let padding = Self::calculate_padding(k.len() + 1);
                     content_buf.extend_from_slice(k.as_bytes());
                     content_buf.push(0);
-                    content_buf.extend_from_slice(&[0].repeat(padding));
+                    content_buf.extend_from_slice(&ZEROS[..padding]);
                     v.encode_object(&mut content_buf)?;
                 }
                 buf.extend_from_slice(&(content_buf.len() as u32).to_le_bytes());
@@ -234,13 +281,11 @@ impl XPCObject {
             }
             XPCObject::Date(date) => {
                 buf.extend_from_slice(&(XPCType::Date as u32).to_le_bytes());
-                buf.extend_from_slice(
-                    &(date
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64)
-                        .to_le_bytes(),
-                );
+                let nanos = date
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                buf.extend_from_slice(&nanos.to_le_bytes());
             }
             XPCObject::String(item) => {
                 let l = item.len() + 1;
@@ -249,7 +294,7 @@ impl XPCObject {
                 buf.extend_from_slice(&(l as u32).to_le_bytes());
                 buf.extend_from_slice(item.as_bytes());
                 buf.push(0);
-                buf.extend_from_slice(&[0].repeat(padding));
+                buf.extend_from_slice(&ZEROS[..padding]);
             }
             XPCObject::Data(data) => {
                 let l = data.len();
@@ -257,7 +302,7 @@ impl XPCObject {
                 buf.extend_from_slice(&(XPCType::Data as u32).to_le_bytes());
                 buf.extend_from_slice(&(l as u32).to_le_bytes());
                 buf.extend_from_slice(data);
-                buf.extend_from_slice(&[0].repeat(padding));
+                buf.extend_from_slice(&ZEROS[..padding]);
             }
             XPCObject::Uuid(uuid) => {
                 buf.extend_from_slice(&(XPCType::Uuid as u32).to_le_bytes());
@@ -288,10 +333,20 @@ impl XPCObject {
             return Err(XpcError::UnexpectedXpcVersion.into());
         }
 
-        Self::decode_object(&mut Cursor::new(&buf[8..]))
+        Self::decode_object(&mut Cursor::new(&buf[8..]), 0)
     }
 
-    fn decode_object(mut cursor: &mut Cursor<&[u8]>) -> Result<Self, IdeviceError> {
+    fn cursor_remaining(cursor: &Cursor<&[u8]>) -> usize {
+        cursor
+            .get_ref()
+            .len()
+            .saturating_sub(cursor.position() as usize)
+    }
+
+    fn decode_object(mut cursor: &mut Cursor<&[u8]>, depth: usize) -> Result<Self, IdeviceError> {
+        if depth > MAX_XPC_DEPTH {
+            return Err(XpcError::MalformedXpc.into());
+        }
         let mut buf_32: [u8; 4] = Default::default();
         cursor.read_exact(&mut buf_32)?;
         let xpc_type = u32::from_le_bytes(buf_32);
@@ -299,12 +354,17 @@ impl XPCObject {
         match xpc_type {
             XPCType::Null => Ok(XPCObject::Null),
             XPCType::Dictionary => {
-                let mut ret = IndexMap::new();
-
                 cursor.read_exact(&mut buf_32)?;
                 let _l = u32::from_le_bytes(buf_32);
                 cursor.read_exact(&mut buf_32)?;
-                let num_entries = u32::from_le_bytes(buf_32);
+                let num_entries = u32::from_le_bytes(buf_32) as usize;
+                // Each dictionary entry requires at least a 4-byte padded key
+                // and a 4-byte value type tag.
+                if num_entries > Self::cursor_remaining(cursor) / 8 {
+                    return Err(XpcError::MalformedXpc.into());
+                }
+                const MAX_INITIAL_CAPACITY: usize = 4096;
+                let mut ret = IndexMap::with_capacity(num_entries.min(MAX_INITIAL_CAPACITY));
                 for _ in 0..num_entries {
                     let mut key_buf = Vec::new();
                     BufRead::read_until(&mut cursor, 0, &mut key_buf)?;
@@ -318,9 +378,12 @@ impl XPCObject {
                         }
                     };
                     let padding = Self::calculate_padding(key.len() + 1);
-
+                    let rem = Self::cursor_remaining(cursor);
+                    if padding > rem {
+                        return Err(IdeviceError::NotEnoughBytes(rem, padding));
+                    }
                     BufRead::consume(&mut cursor, padding);
-                    ret.insert(key, Self::decode_object(cursor)?);
+                    ret.insert(key, Self::decode_object(cursor, depth + 1)?);
                 }
                 Ok(XPCObject::Dictionary(ret))
             }
@@ -328,11 +391,16 @@ impl XPCObject {
                 cursor.read_exact(&mut buf_32)?;
                 let _l = u32::from_le_bytes(buf_32);
                 cursor.read_exact(&mut buf_32)?;
-                let num_entries = u32::from_le_bytes(buf_32);
+                let num_entries = u32::from_le_bytes(buf_32) as usize;
+                // Each array element requires at least a 4-byte type tag.
+                if num_entries > Self::cursor_remaining(cursor) / 4 {
+                    return Err(XpcError::MalformedXpc.into());
+                }
 
-                let mut ret = Vec::new();
+                const MAX_INITIAL_CAPACITY: usize = 4096;
+                let mut ret = Vec::with_capacity(num_entries.min(MAX_INITIAL_CAPACITY));
                 for _i in 0..num_entries {
-                    ret.push(Self::decode_object(cursor)?);
+                    ret.push(Self::decode_object(cursor, depth + 1)?);
                 }
                 Ok(XPCObject::Array(ret))
             }
@@ -355,10 +423,10 @@ impl XPCObject {
             XPCType::Date => {
                 let mut buf: [u8; 8] = Default::default();
                 cursor.read_exact(&mut buf)?;
-                Ok(XPCObject::Date(
-                    std::time::UNIX_EPOCH
-                        + std::time::Duration::from_nanos(u64::from_le_bytes(buf)),
-                ))
+                let dt = std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_nanos(u64::from_le_bytes(buf)))
+                    .ok_or(XpcError::MalformedXpc)?;
+                Ok(XPCObject::Date(dt))
             }
 
             XPCType::String => {
@@ -366,6 +434,14 @@ impl XPCObject {
                 cursor.read_exact(&mut buf_32)?;
                 let l = u32::from_le_bytes(buf_32) as usize;
                 let padding = Self::calculate_padding(l);
+                let rem = Self::cursor_remaining(cursor);
+                if l == 0 || l > rem {
+                    return Err(if l == 0 {
+                        XpcError::InvalidCString.into()
+                    } else {
+                        IdeviceError::NotEnoughBytes(rem, l)
+                    });
+                }
 
                 let mut key_buf = vec![0; l];
                 cursor.read_exact(&mut key_buf)?;
@@ -376,7 +452,8 @@ impl XPCObject {
                     Some(k) => k,
                     None => return Err(XpcError::InvalidCString.into()),
                 };
-                BufRead::consume(&mut cursor, padding);
+                let rem = Self::cursor_remaining(cursor);
+                BufRead::consume(&mut cursor, padding.min(rem));
                 Ok(XPCObject::String(key))
             }
             XPCType::Bool => {
@@ -388,10 +465,15 @@ impl XPCObject {
                 cursor.read_exact(&mut buf_32)?;
                 let l = u32::from_le_bytes(buf_32) as usize;
                 let padding = Self::calculate_padding(l);
+                let rem = Self::cursor_remaining(cursor);
+                if l > rem {
+                    return Err(IdeviceError::NotEnoughBytes(rem, l));
+                }
 
                 let mut data = vec![0; l];
                 cursor.read_exact(&mut data)?;
-                BufRead::consume(&mut cursor, padding);
+                let rem = Self::cursor_remaining(cursor);
+                BufRead::consume(&mut cursor, padding.min(rem));
                 Ok(XPCObject::Data(data))
             }
             XPCType::Uuid => {
@@ -405,7 +487,7 @@ impl XPCObject {
                 let msg_id = u64::from_le_bytes(id_buf);
 
                 // The next thing in the stream is a full XPC object
-                let inner = Self::decode_object(cursor)?;
+                let inner = Self::decode_object(cursor, depth + 1)?;
                 Ok(XPCObject::FileTransfer {
                     msg_id,
                     data: Box::new(inner),
@@ -466,8 +548,7 @@ impl XPCObject {
     }
 
     fn calculate_padding(len: usize) -> usize {
-        let c = ((len as f64) / 4.0).ceil();
-        (c * 4.0 - (len as f64)) as usize
+        (4 - (len & 3)) & 3
     }
 }
 
@@ -512,10 +593,17 @@ impl XPCMessage {
             data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
         ]);
         debug!("Body_len: {body_len}");
+        if body_len > MAX_XPC_MESSAGE_LEN {
+            warn!("XPCMessage body_len ({body_len}) exceeds limit ({MAX_XPC_MESSAGE_LEN})");
+            return Err(XpcError::MalformedXpc.into());
+        }
         let message_id = u64::from_le_bytes([
             data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
         ]);
-        if body_len + 24 > data.len() as u64 {
+        let Some(total_len) = body_len.checked_add(24) else {
+            return Err(XpcError::MalformedXpc.into());
+        };
+        if total_len > data.len() as u64 {
             debug!(
                 "Body length is {body_len}, but received bytes is {}",
                 data.len()
@@ -590,5 +678,74 @@ impl std::fmt::Debug for XPCMessage {
             self.message_id,
             self.message
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_plist_handles_u64_max_date_uid_without_panicking() {
+        let mut dict = plist::Dictionary::new();
+        dict.insert("big_u64".into(), plist::Value::Integer(u64::MAX.into()));
+        dict.insert(
+            "date".into(),
+            plist::Value::Date(plist::Date::from(std::time::UNIX_EPOCH)),
+        );
+        dict.insert("uid".into(), plist::Value::Uid(plist::Uid::new(42)));
+
+        let obj = XPCObject::from(plist::Value::Dictionary(dict));
+        let map = obj.as_dictionary().unwrap();
+        assert_eq!(map.get("big_u64"), Some(&XPCObject::UInt64(u64::MAX)));
+        assert_eq!(map.get("uid"), Some(&XPCObject::UInt64(42)));
+        assert!(matches!(map.get("date"), Some(XPCObject::Date(_))));
+
+        // Round-trip via encode -> decode -> into_plist preserves bytes.
+        let bytes = obj.encode().unwrap();
+        let decoded = XPCObject::decode(&bytes).unwrap();
+        let plist_val = decoded.into_plist();
+        let out = plist_val.as_dictionary().unwrap();
+        assert_eq!(
+            out.get("big_u64").and_then(|v| v.as_unsigned_integer()),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn decode_rejects_overflow_oversized_and_deeply_nested_inputs() {
+        // 1) body_len = u64::MAX must fail cleanly without overflow panic.
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x29b00b92_u32.to_le_bytes());
+        msg.extend_from_slice(&1u32.to_le_bytes());
+        msg.extend_from_slice(&u64::MAX.to_le_bytes());
+        msg.extend_from_slice(&0u64.to_le_bytes());
+        assert!(XPCMessage::decode(&msg).is_err());
+
+        // 2) Data object claiming 2 GiB with only 0 remaining bytes must reject before alloc.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&0x42133742_u32.to_le_bytes());
+        crafted.extend_from_slice(&5u32.to_le_bytes());
+        crafted.extend_from_slice(&(XPCType::Data as u32).to_le_bytes());
+        crafted.extend_from_slice(&(0x8000_0000_u32).to_le_bytes());
+        assert!(XPCObject::decode(&crafted).is_err());
+
+        // 3) Deeply nested arrays (> MAX_XPC_DEPTH) must fail cleanly instead of stack overflow.
+        let mut deep = XPCObject::Null;
+        for _ in 0..(MAX_XPC_DEPTH + 4) {
+            deep = XPCObject::Array(vec![deep]);
+        }
+        let encoded = deep.encode().unwrap();
+        assert!(XPCObject::decode(&encoded).is_err());
+    }
+
+    #[test]
+    fn calculate_padding_matches_four_byte_alignment() {
+        assert_eq!(XPCObject::calculate_padding(0), 0);
+        assert_eq!(XPCObject::calculate_padding(1), 3);
+        assert_eq!(XPCObject::calculate_padding(2), 2);
+        assert_eq!(XPCObject::calculate_padding(3), 1);
+        assert_eq!(XPCObject::calculate_padding(4), 0);
+        assert_eq!(XPCObject::calculate_padding(5), 3);
     }
 }

@@ -88,7 +88,7 @@ impl RpPairingFile {
     /// Parse from plist bytes (XML or binary).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdeviceError> {
         let mut p: Dictionary = plist::from_bytes(bytes)?;
-        debug!("Read dictionary for rppairingfile: {p:#?}");
+        debug!("Read rppairingfile dictionary ({} keys)", p.len());
 
         let public_key = match p
             .remove("public_key")
@@ -161,9 +161,24 @@ impl RpPairingFile {
 impl std::fmt::Debug for RpPairingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RpPairingFile")
+            .field("e_private_key", &"<redacted>")
             .field("e_public_key", &self.e_public_key)
             .field("identifier", &self.identifier)
-            .field("alt_irk", &self.alt_irk)
+            .field("alt_irk", &self.alt_irk.as_ref().map(|_| "<redacted>"))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rp_pairing_file_debug_redacts_alt_irk() {
+        let mut rp = RpPairingFile::generate("test-host");
+        rp.alt_irk = Some(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        let dbg = format!("{rp:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("222, 173, 190, 239"));
     }
 }

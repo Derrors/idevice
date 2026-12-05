@@ -39,7 +39,7 @@ pub mod mobileactivationd;
 pub mod mobilebackup2;
 #[cfg(feature = "notification_proxy")]
 pub mod notification_proxy;
-#[cfg(feature = "syslog_relay")]
+#[cfg(feature = "os_trace_relay")]
 pub mod os_trace_relay;
 #[cfg(feature = "pcapd")]
 pub mod pcapd;

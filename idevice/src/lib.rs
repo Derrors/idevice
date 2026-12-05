@@ -59,7 +59,7 @@ use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
 use rustls::{crypto::CryptoProvider, pki_types::ServerName};
 use std::io::{self, BufWriter};
-#[cfg(any(feature = "rustls", feature = "openssl"))]
+#[cfg(all(feature = "openssl", not(feature = "rustls")))]
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -131,24 +131,23 @@ pub(crate) async fn connect_service_socket(
     service_name: std::borrow::Cow<'static, str>,
 ) -> Result<Idevice, IdeviceError> {
     let mut lockdown = LockdownClient::connect(provider).await?;
+    let pairing_file = provider.get_pairing_file().await?;
+    let legacy = lockdown.start_session(&pairing_file).await?;
 
-    let legacy = lockdown
-        .start_session(&provider.get_pairing_file().await?)
-        .await?;
-    // Best-effort fetch UDID for downstream defaults (e.g., MobileBackup2 Target/Source identifiers)
-    let udid_value = match lockdown.get_value(Some("UniqueDeviceID"), None).await {
-        Ok(v) => v.as_string().map(|s| s.to_string()),
-        Err(_) => None,
+    // Only mobilebackup2 uses `Idevice::udid` for Target/Source defaults; skip
+    // the extra lockdown GetValue round-trip on every other service connect.
+    let udid_value = if service_name.as_ref() == obf!("com.apple.mobilebackup2").as_ref() {
+        match lockdown.get_value(Some("UniqueDeviceID"), None).await {
+            Ok(v) => v.as_string().map(|s| s.to_string()),
+            Err(_) => None,
+        }
+    } else {
+        None
     };
 
-    let (port, ssl) = lockdown.start_service(service_name).await?;
-
-    let mut idevice = provider.connect(port).await?;
-    if ssl {
-        idevice
-            .start_session(&provider.get_pairing_file().await?, legacy)
-            .await?;
-    }
+    let mut idevice = lockdown
+        .start_service_stream(provider, &pairing_file, legacy, service_name.into_owned())
+        .await?;
 
     if let Some(udid) = udid_value {
         idevice.set_udid(udid);
@@ -708,6 +707,12 @@ impl Idevice {
                     "oversized StartSession response".into(),
                 ));
             }
+            const MAX_PLIST_LEN: u32 = 64 * 1024 * 1024;
+            if len > MAX_PLIST_LEN {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "oversized plist response ({len} bytes)"
+                )));
+            }
             let mut buf = vec![0; len as usize];
             socket.read_exact(&mut buf).await?;
             let res: plist::Value = plist::from_bytes(&buf)?;
@@ -786,13 +791,13 @@ impl Idevice {
             }
 
             ensure_default_crypto_provider();
-            let config = sni::create_client_config(pairing_file).map_err(|err| {
+            let config = sni::cached_client_config(pairing_file).map_err(|err| {
                 if matches!(err, IdeviceError::DeviceIdentityVerification) {
                     self.record_identity_failure();
                 }
                 err
             })?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let connector = tokio_rustls::TlsConnector::from(config);
 
             let socket = connector
                 .connect(ServerName::try_from("Device").unwrap(), socket)

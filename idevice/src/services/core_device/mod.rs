@@ -216,11 +216,13 @@ impl<R: ReadWrite> CoreDeviceServiceClient<R> {
             Some(r) => r,
             None => {
                 // The device replied with an error rather than an output. Surface
-                // its contents (commonly under "CoreDevice.error") so callers can
-                // see why a feature invocation was rejected.
+                // a decoded NSError description when present so callers see why
+                // the feature invocation was rejected rather than raw bytes.
                 warn!("XPC response did not have an output: {res:?}");
                 return match res.get("CoreDevice.error") {
-                    Some(e) => Err(CoreDeviceError::DeviceError(format!("{e:?}")).into()),
+                    Some(e) => {
+                        Err(CoreDeviceError::DeviceError(format_core_device_error(e)).into())
+                    }
                     None => Err(CoreDeviceError::MissingField("CoreDevice.output").into()),
                 };
             }
@@ -256,14 +258,16 @@ fn parse_stream_response(response: plist::Value) -> Result<StreamingResponse, Id
         Some(_) => return Err(CoreDeviceError::MalformedField("sideChannelStatus").into()),
         None => {
             return match response.get("CoreDevice.error") {
-                Some(error) => Err(CoreDeviceError::DeviceError(format!("{error:?}")).into()),
+                Some(error) => {
+                    Err(CoreDeviceError::DeviceError(format_core_device_error(error)).into())
+                }
                 None => Err(CoreDeviceError::MissingField("sideChannelStatus").into()),
             };
         }
     };
 
     if let Some(error) = status.remove("receivedError") {
-        return Err(CoreDeviceError::DeviceError(format!("{error:?}")).into());
+        return Err(CoreDeviceError::DeviceError(format_core_device_error(&error)).into());
     }
     if status.contains_key("finishStreaming") {
         return Ok(StreamingResponse::Finished);
@@ -279,6 +283,10 @@ fn parse_stream_response(response: plist::Value) -> Result<StreamingResponse, Id
         .cloned()
         .ok_or(CoreDeviceError::MalformedField("elements"))?;
     Ok(StreamingResponse::Elements(elements))
+}
+
+fn format_core_device_error(error: &plist::Value) -> String {
+    crate::utils::ns_error::format_ns_error(error).unwrap_or_else(|| format!("{error:?}"))
 }
 
 fn create_xpc_version_from_string(version: impl Into<String>) -> xpc::Dictionary {

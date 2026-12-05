@@ -65,8 +65,11 @@ impl<R: ReadWrite> ScreenCaptureServiceClient<R> {
             )
             .await?;
 
-        match res.as_dictionary().and_then(|d| d.get("image")) {
-            Some(plist::Value::Data(image)) => Ok(image.clone()),
+        match res {
+            plist::Value::Dictionary(mut dict) => match dict.remove("image") {
+                Some(plist::Value::Data(image)) => Ok(image),
+                _ => Err(CoreDeviceError::MissingField("image").into()),
+            },
             _ => Err(CoreDeviceError::MissingField("image").into()),
         }
     }

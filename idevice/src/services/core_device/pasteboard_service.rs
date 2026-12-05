@@ -249,6 +249,80 @@ fn parse_item(index: usize, item: &plist::Value) -> PasteboardItem {
     PasteboardItem { index, types, data }
 }
 
+/// Source metadata attached to a `SET` request.
+///
+/// When present, iOS `dtpasteboardd` writes the items as local-only
+/// (`setItemProviders:localOnly:expirationDate:`) rather than propagating them
+/// over Universal Clipboard to other Apple devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteboardSourceMetadata {
+    pub nonce: String,
+    pub pasteboard_name: String,
+    pub change_count: i64,
+}
+
+/// One pasteboard item to write via [`PasteboardServiceClient::set_items`]:
+/// its declared UTIs in priority order and inline bytes for each UTI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteboardWriteItem {
+    pub types: Vec<String>,
+    pub data: Vec<(String, Vec<u8>)>,
+}
+
+fn build_set_message(
+    pasteboard_name: &str,
+    items: &[PasteboardWriteItem],
+    source_metadata: Option<&PasteboardSourceMetadata>,
+) -> XPCObject {
+    let xpc_items: Vec<XPCObject> = items
+        .iter()
+        .map(|item| {
+            let mut data = Dictionary::new();
+            for (uti, bytes) in &item.data {
+                let mut datum = Dictionary::new();
+                datum.insert("data".into(), XPCObject::Data(bytes.clone()));
+                data.insert(uti.clone(), XPCObject::Dictionary(datum));
+            }
+            let mut entry = Dictionary::new();
+            entry.insert(
+                "types".into(),
+                XPCObject::Array(
+                    item.types
+                        .iter()
+                        .map(|t| XPCObject::String(t.clone()))
+                        .collect(),
+                ),
+            );
+            entry.insert("data".into(), XPCObject::Dictionary(data));
+            XPCObject::Dictionary(entry)
+        })
+        .collect();
+
+    let source = match source_metadata {
+        Some(meta) => {
+            let mut s = Dictionary::new();
+            s.insert("nonce".into(), XPCObject::String(meta.nonce.clone()));
+            s.insert(
+                "pasteboardName".into(),
+                XPCObject::String(meta.pasteboard_name.clone()),
+            );
+            s.insert("changeCount".into(), XPCObject::Int64(meta.change_count));
+            XPCObject::Dictionary(s)
+        }
+        None => XPCObject::Null,
+    };
+
+    let mut msg = Dictionary::new();
+    msg.insert("command".into(), XPCObject::String("SET".into()));
+    msg.insert(
+        "pasteboardName".into(),
+        XPCObject::String(pasteboard_name.to_owned()),
+    );
+    msg.insert("items".into(), XPCObject::Array(xpc_items));
+    msg.insert("sourceMetadata".into(), source);
+    XPCObject::Dictionary(msg)
+}
+
 fn parse_payload(datum: &plist::Value) -> PasteboardPayload {
     let Some(d) = datum.as_dictionary() else {
         return PasteboardPayload::Promised { size: None };
@@ -256,7 +330,9 @@ fn parse_payload(datum: &plist::Value) -> PasteboardPayload {
     if let Some(bytes) = d.get("data").and_then(|v| v.as_data()) {
         PasteboardPayload::Inline(bytes.to_vec())
     } else if let Some(err) = d.get("error") {
-        PasteboardPayload::Error(format!("{err:?}"))
+        PasteboardPayload::Error(
+            crate::utils::ns_error::format_ns_error(err).unwrap_or_else(|| format!("{err:?}")),
+        )
     } else {
         PasteboardPayload::Promised {
             size: d.get("size").and_then(|s| s.as_signed_integer()),
@@ -314,31 +390,38 @@ impl<R: ReadWrite> PasteboardServiceClient<R> {
         Ok(PasteboardSnapshot::from_message(&reply)?)
     }
 
+    /// Replace the contents of `pasteboard_name` with arbitrary multi-UTI
+    /// `items`.
+    ///
+    /// Pass `Some(source_metadata)` so iOS `dtpasteboardd` writes the items
+    /// locally instead of broadcasting them via Universal Clipboard.
+    pub async fn set_items(
+        &mut self,
+        pasteboard_name: &str,
+        items: &[PasteboardWriteItem],
+        source_metadata: Option<&PasteboardSourceMetadata>,
+    ) -> Result<(), IdeviceError> {
+        let msg = build_set_message(pasteboard_name, items, source_metadata);
+        self.inner.send_object(msg, true).await?;
+        // Drain the SET_REPLY ack; it carries no information we surface.
+        self.inner.recv().await?;
+        Ok(())
+    }
+
     /// Replace the contents of `pasteboard_name` with a single UTF-8 `text` value.
     pub async fn set_text(
         &mut self,
         text: &str,
         pasteboard_name: &str,
     ) -> Result<(), IdeviceError> {
-        let mut data = Dictionary::new();
-        for uti in TEXT_UTIS {
-            data.insert(uti.into(), xpc!({ "data": text.as_bytes() }));
-        }
-
-        let msg = xpc!({
-            "command": "SET",
-            "pasteboardName": pasteboard_name,
-            "items": [{
-                "types": TEXT_UTIS.to_vec(),
-                "data": XPCObject::Dictionary(data),
-            }],
-            "sourceMetadata": XPCObject::Null,
-        });
-
-        self.inner.send_object(msg, true).await?;
-        // Drain the SET_REPLY ack; it carries no information we surface.
-        self.inner.recv().await?;
-        Ok(())
+        let item = PasteboardWriteItem {
+            types: TEXT_UTIS.iter().map(|t| (*t).to_owned()).collect(),
+            data: TEXT_UTIS
+                .iter()
+                .map(|uti| ((*uti).to_owned(), text.as_bytes().to_vec()))
+                .collect(),
+        };
+        self.set_items(pasteboard_name, &[item], None).await
     }
 
     /// Replace the contents of `pasteboard_name` with a single image item of the
@@ -349,23 +432,11 @@ impl<R: ReadWrite> PasteboardServiceClient<R> {
         uti: &str,
         pasteboard_name: &str,
     ) -> Result<(), IdeviceError> {
-        let mut data = Dictionary::new();
-        data.insert(uti.into(), xpc!({ "data": bytes }));
-
-        let msg = xpc!({
-            "command": "SET",
-            "pasteboardName": pasteboard_name,
-            "items": [{
-                "types": vec![uti],
-                "data": XPCObject::Dictionary(data),
-            }],
-            "sourceMetadata": XPCObject::Null,
-        });
-
-        self.inner.send_object(msg, true).await?;
-        // Drain the SET_REPLY ack; it carries no information we surface.
-        self.inner.recv().await?;
-        Ok(())
+        let item = PasteboardWriteItem {
+            types: vec![uti.to_owned()],
+            data: vec![(uti.to_owned(), bytes.to_vec())],
+        };
+        self.set_items(pasteboard_name, &[item], None).await
     }
 
     /// Fetch the bytes of a promised item (`RESOLVE` -> `DATA`). `item_index` is
@@ -441,5 +512,42 @@ impl<R: ReadWrite> PasteboardServiceClient<R> {
     pub async fn recv_push(&mut self) -> Result<PasteboardSnapshot, IdeviceError> {
         let push = self.inner.recv_root().await?;
         Ok(PasteboardSnapshot::from_message(&push)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_message_encodes_multi_item_and_optional_source_metadata() {
+        let items = vec![PasteboardWriteItem {
+            types: vec!["public.utf8-plain-text".into(), "public.html".into()],
+            data: vec![
+                ("public.utf8-plain-text".into(), b"hello".to_vec()),
+                ("public.html".into(), b"<b>hello</b>".to_vec()),
+            ],
+        }];
+        let meta = PasteboardSourceMetadata {
+            nonce: "host-nonce-1".into(),
+            pasteboard_name: "iphone-control".into(),
+            change_count: 7,
+        };
+
+        let with_meta = build_set_message(GENERAL_PASTEBOARD, &items, Some(&meta));
+        let dict = with_meta.as_dictionary().unwrap();
+        assert_eq!(dict["command"].as_string(), Some("SET"));
+        assert_eq!(dict["pasteboardName"].as_string(), Some(GENERAL_PASTEBOARD));
+        let src = dict["sourceMetadata"].as_dictionary().unwrap();
+        assert_eq!(src["nonce"].as_string(), Some("host-nonce-1"));
+        assert_eq!(src["pasteboardName"].as_string(), Some("iphone-control"));
+        assert_eq!(src["changeCount"].as_signed_integer(), Some(7));
+        assert_eq!(dict["items"].as_array().unwrap().len(), 1);
+
+        let without_meta = build_set_message(GENERAL_PASTEBOARD, &items, None);
+        assert_eq!(
+            without_meta.as_dictionary().unwrap()["sourceMetadata"],
+            XPCObject::Null
+        );
     }
 }

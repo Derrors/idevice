@@ -7,4 +7,5 @@
 ))]
 pub mod installation;
 
+pub mod ns_error;
 pub mod plist;

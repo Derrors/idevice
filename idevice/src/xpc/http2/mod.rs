@@ -2,6 +2,7 @@
 
 use frame::HttpFrame;
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -13,9 +14,16 @@ pub use frame::Setting;
 const HTTP2_MAGIC: &[u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes();
 
 /// HTTP/2 default initial flow-control window for both the connection and each
-/// stream (RFC 7540 §6.9.2). The peer can raise the per-stream default via a
+/// stream (RFC 9113 §6.9.2). The peer can raise the per-stream default via a
 /// SETTINGS `InitialWindowSize`.
 const DEFAULT_WINDOW: i64 = 65535;
+
+/// Maximum legal HTTP/2 flow-control window size (`2^31 - 1`, RFC 9113 §6.9.1).
+const MAX_WINDOW_SIZE: i64 = 0x7FFF_FFFF;
+
+/// Upper bound on how long [`Http2Client::send`] waits for the peer to replenish
+/// a stalled flow-control window before failing with `TimedOut`.
+const DEFAULT_FLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct Http2Client<R: ReadWrite> {
@@ -29,6 +37,18 @@ pub struct Http2Client<R: ReadWrite> {
     /// The peer's current SETTINGS `InitialWindowSize` — the window each *new*
     /// stream starts with.
     peer_initial_window: i64,
+    /// Our advertised connection-level receive window capacity, used to pick
+    /// the threshold at which inbound bytes trigger a coalesced WINDOW_UPDATE.
+    local_conn_window: u32,
+    /// Our advertised per-stream `InitialWindowSize`, used to pick the per-stream
+    /// WINDOW_UPDATE coalescing threshold.
+    local_initial_window: u32,
+    /// Inbound connection bytes received since our last connection WINDOW_UPDATE.
+    conn_unacked_recv: u32,
+    /// Per-stream inbound bytes received since our last stream WINDOW_UPDATE.
+    stream_unacked_recv: HashMap<u32, u32>,
+    /// Maximum wait for a peer `WINDOW_UPDATE` when our send window is exhausted.
+    flow_control_timeout: Duration,
     /// Raw inbound bytes not yet parsed into a whole frame. Persisting this
     /// across reads keeps [`Self::pump`] cancellation-safe: a partially-received
     /// frame survives a dropped read.
@@ -50,9 +70,32 @@ impl<R: ReadWrite> Http2Client<R> {
             conn_send_window: DEFAULT_WINDOW,
             stream_send_windows: HashMap::new(),
             peer_initial_window: DEFAULT_WINDOW,
+            local_conn_window: DEFAULT_WINDOW as u32,
+            local_initial_window: DEFAULT_WINDOW as u32,
+            conn_unacked_recv: 0,
+            stream_unacked_recv: HashMap::new(),
+            flow_control_timeout: DEFAULT_FLOW_CONTROL_TIMEOUT,
             recv_buf: Vec::new(),
             finished_file_transfer_streams: std::collections::HashSet::new(),
         })
+    }
+
+    /// Override how long outbound sends wait for the peer to replenish a closed
+    /// HTTP/2 flow-control window before failing with `ErrorKind::TimedOut`.
+    #[allow(dead_code)]
+    pub fn set_flow_control_timeout(&mut self, timeout: Duration) {
+        self.flow_control_timeout = timeout;
+    }
+
+    /// Compute the threshold (in bytes) at which we emit a coalesced
+    /// `WINDOW_UPDATE` for a receive window of `window_size`.
+    ///
+    /// Targets 1/4 of the window clamped to `[16 KiB, 256 KiB]` — e.g. 16 KiB
+    /// for the default 64 KiB window and 256 KiB for RemoteXPC's 1 MiB window —
+    /// while never exceeding half the window so tiny windows cannot deadlock.
+    fn window_update_threshold(window_size: u32) -> u32 {
+        let target = (window_size / 4).clamp(16 * 1024, 256 * 1024);
+        target.min((window_size / 2).max(1))
     }
 
     /// Read the next whole frame, buffering raw bytes in `recv_buf` until one is
@@ -81,6 +124,11 @@ impl<R: ReadWrite> Http2Client<R> {
         settings: Vec<frame::Setting>,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
+        for setting in &settings {
+            if let frame::Setting::InitialWindowSize(size) = setting {
+                self.local_initial_window = *size;
+            }
+        }
         let frame = frame::SettingsFrame {
             settings,
             stream_id,
@@ -101,8 +149,14 @@ impl<R: ReadWrite> Http2Client<R> {
             increment_size,
             stream_id,
         }
-        .serialize();
+        .to_bytes();
         self.inner.write_all(&frame).await?;
+        if stream_id == 0 {
+            self.local_conn_window = self
+                .local_conn_window
+                .saturating_add(increment_size)
+                .min(0x7FFF_FFFF);
+        }
         self.inner.flush().await?;
         Ok(())
     }
@@ -141,13 +195,13 @@ impl<R: ReadWrite> Http2Client<R> {
         end_stream: bool,
     ) -> Result<(), IdeviceError> {
         const MAX_FRAME_SIZE: usize = 16384;
-        let mut chunks = payload.chunks(MAX_FRAME_SIZE).peekable();
         // Always send at least one frame, even for an empty payload. An empty
         // DATA frame costs no flow-control window, so send it directly.
-        if chunks.peek().is_none() {
+        if payload.is_empty() {
             let frame = frame::DataFrame {
                 stream_id,
                 payload: Vec::new(),
+                wire_len: 0,
                 end_stream,
             }
             .serialize();
@@ -155,30 +209,54 @@ impl<R: ReadWrite> Http2Client<R> {
             self.inner.flush().await?;
             return Ok(());
         }
-        while let Some(chunk) = chunks.next() {
-            let need = chunk.len() as i64;
-            // Respect the peer's flow-control window: a DATA frame must not exceed
-            // either the connection-level or the stream-level send window, or the
-            // peer aborts the connection with a GOAWAY (FLOW_CONTROL_ERROR). When
-            // either window is exhausted, pump inbound frames until the peer grants
-            // more room with a WINDOW_UPDATE. (Matters for large payloads like
-            // pasteboard images; small ones fit in the initial 64 KiB window.)
-            while self.conn_send_window < need || self.stream_send_window(stream_id) < need {
-                self.pump().await?;
+
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            // Respect the peer's flow-control window: slice each DATA frame to
+            // `min(remaining, MAX_FRAME_SIZE, avail)` so a peer advertising
+            // `InitialWindowSize < 16384` (or a partially consumed window) still
+            // makes forward progress instead of deadlocking waiting for 16 KiB.
+            if self.available_send_window(stream_id) <= 0 {
+                // Flush anything already written in this send loop before waiting
+                // on the peer, otherwise a buffered transport would hide those
+                // frames from the peer and deadlock WINDOW_UPDATE.
+                self.inner.flush().await?;
+                let timeout = self.flow_control_timeout;
+                crate::time::timeout(timeout, async {
+                    while self.available_send_window(stream_id) <= 0 {
+                        self.pump().await?;
+                    }
+                    Ok::<(), IdeviceError>(())
+                })
+                .await
+                .map_err(|_| {
+                    IdeviceError::Socket(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for HTTP/2 WINDOW_UPDATE",
+                    ))
+                })??;
             }
+
+            let avail = self
+                .available_send_window(stream_id)
+                .min(MAX_FRAME_SIZE as i64) as usize;
+            let take = (payload.len() - offset).min(avail);
+            let is_last = offset + take == payload.len();
             let frame = frame::DataFrame {
                 stream_id,
-                payload: chunk.to_vec(),
+                payload: payload[offset..offset + take].to_vec(),
+                wire_len: take as u32,
                 // Only the last chunk carries END_STREAM.
-                end_stream: end_stream && chunks.peek().is_none(),
+                end_stream: end_stream && is_last,
             }
             .serialize();
             self.inner.write_all(&frame).await?;
-            self.conn_send_window -= need;
+            self.conn_send_window -= take as i64;
             *self
                 .stream_send_windows
                 .get_mut(&stream_id)
-                .expect("seeded by stream_send_window above") -= need;
+                .expect("seeded by available_send_window above") -= take as i64;
+            offset += take;
         }
         self.inner.flush().await?;
         Ok(())
@@ -191,6 +269,13 @@ impl<R: ReadWrite> Http2Client<R> {
             .stream_send_windows
             .entry(stream_id)
             .or_insert(self.peer_initial_window)
+    }
+
+    /// Effective send window for `stream_id`: the tighter of the connection and
+    /// stream windows.
+    fn available_send_window(&mut self, stream_id: u32) -> i64 {
+        self.conn_send_window
+            .min(self.stream_send_window(stream_id))
     }
 
     /// Reads the next buffered payload from whichever of `stream_ids` produces
@@ -221,45 +306,85 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     /// Read and handle a single inbound frame: ack SETTINGS (applying any
-    /// `InitialWindowSize` change), apply WINDOW_UPDATEs to our send windows,
-    /// replenish the peer's receive window for inbound DATA and buffer that DATA
-    /// by stream. GOAWAY / RST_STREAM surface as errors via [`frame::Frame::next`].
+    /// `InitialWindowSize` change), answer PINGs, apply WINDOW_UPDATEs to our
+    /// send windows, coalesce receive-window replenishment for inbound DATA,
+    /// and buffer that DATA by stream. GOAWAY / unexpected RST_STREAM surface
+    /// as errors.
     async fn pump(&mut self) -> Result<(), IdeviceError> {
         let frame = self.next_frame().await?;
         match frame {
-            frame::Frame::Settings(settings_frame) if settings_frame.flags != 1 => {
+            frame::Frame::Settings(settings_frame) if settings_frame.flags & 0x01 == 0 => {
                 // Adjust every existing stream's send window by the delta in the
-                // new InitialWindowSize (RFC 7540 §6.9.2), then ack.
+                // new InitialWindowSize (RFC 9113 §6.9.2), then ack on stream 0.
                 for setting in &settings_frame.settings {
                     if let frame::Setting::InitialWindowSize(new) = setting {
+                        if (*new as i64) > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 SETTINGS InitialWindowSize exceeds 2^31-1".into(),
+                            ));
+                        }
                         let delta = *new as i64 - self.peer_initial_window;
                         self.peer_initial_window = *new as i64;
                         for w in self.stream_send_windows.values_mut() {
-                            *w += delta;
+                            let updated = w.saturating_add(delta);
+                            if updated > MAX_WINDOW_SIZE {
+                                return Err(IdeviceError::UnexpectedResponse(
+                                    "HTTP/2 stream send window overflow after SETTINGS".into(),
+                                ));
+                            }
+                            *w = updated;
                         }
                     }
                 }
                 let ack = frame::SettingsFrame {
                     settings: Vec::new(),
-                    stream_id: settings_frame.stream_id,
+                    stream_id: 0,
                     flags: 1,
                 }
                 .serialize();
                 self.inner.write_all(&ack).await?;
                 self.inner.flush().await?;
             }
+            frame::Frame::Ping(ping) if !ping.ack => {
+                let ack = frame::PingFrame {
+                    data: ping.data,
+                    ack: true,
+                }
+                .serialize();
+                self.inner.write_all(&ack).await?;
+                self.inner.flush().await?;
+            }
             frame::Frame::WindowUpdate(w) => {
-                if w.stream_id == 0 {
-                    self.conn_send_window += w.increment_size as i64;
-                } else {
-                    let initial = self.peer_initial_window;
-                    *self
-                        .stream_send_windows
-                        .entry(w.stream_id)
-                        .or_insert(initial) += w.increment_size as i64;
+                if w.increment_size > 0 {
+                    if w.stream_id == 0 {
+                        let updated = self
+                            .conn_send_window
+                            .saturating_add(w.increment_size as i64);
+                        if updated > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 connection flow-control window overflow".into(),
+                            ));
+                        }
+                        self.conn_send_window = updated;
+                    } else {
+                        let initial = self.peer_initial_window;
+                        let entry = self
+                            .stream_send_windows
+                            .entry(w.stream_id)
+                            .or_insert(initial);
+                        let updated = entry.saturating_add(w.increment_size as i64);
+                        if updated > MAX_WINDOW_SIZE {
+                            return Err(IdeviceError::UnexpectedResponse(
+                                "HTTP/2 stream flow-control window overflow".into(),
+                            ));
+                        }
+                        *entry = updated;
+                    }
                 }
             }
             frame::Frame::RstStream(rst) => {
+                self.stream_unacked_recv.remove(&rst.stream_id);
+                self.stream_send_windows.remove(&rst.stream_id);
                 if self.finished_file_transfer_streams.remove(&rst.stream_id) {
                     debug!(
                         "Device reset finished file transfer stream {}",
@@ -276,8 +401,9 @@ impl<R: ReadWrite> Http2Client<R> {
                     data_frame.payload.len()
                 );
 
-                let len = data_frame.payload.len() as u32;
+                let wire_len = data_frame.wire_len;
                 let stream_id = data_frame.stream_id;
+                let end_stream = data_frame.end_stream;
                 // Cache the payload BEFORE any await so a cancelled pump (the poll
                 // tick interrupting `recv_push`) can never drop it.
                 self.cache
@@ -288,32 +414,411 @@ impl<R: ReadWrite> Http2Client<R> {
                         VecDeque::new()
                     })
                     .push_back(data_frame.payload);
-                if len > 0 {
-                    // Replenish the peer's view of our receive window so it keeps
-                    // sending (e.g. the rest of a large pasteboard image). Queue
-                    // both WINDOW_UPDATE frames, then flush once: write_all on the
-                    // tunnel stream queues a whole frame without suspending, so a
-                    // cancellation can only land on the flush — by which point both
-                    // frames are already queued (never a torn or dropped update).
-                    let conn = frame::WindowUpdateFrame {
-                        increment_size: len,
-                        stream_id: 0,
+
+                if wire_len > 0 {
+                    self.conn_unacked_recv = self.conn_unacked_recv.saturating_add(wire_len);
+                }
+                if end_stream {
+                    // Peer closed its send half of this stream; no stream-level
+                    // WINDOW_UPDATE is needed anymore.
+                    self.stream_unacked_recv.remove(&stream_id);
+                } else if wire_len > 0 {
+                    let entry = self.stream_unacked_recv.entry(stream_id).or_insert(0);
+                    *entry = entry.saturating_add(wire_len);
+                }
+
+                let conn_threshold = Self::window_update_threshold(self.local_conn_window);
+                let stream_threshold = Self::window_update_threshold(self.local_initial_window);
+                let stream_pending = if end_stream {
+                    0
+                } else {
+                    self.stream_unacked_recv
+                        .get(&stream_id)
+                        .copied()
+                        .unwrap_or(0)
+                };
+
+                if self.conn_unacked_recv >= conn_threshold || stream_pending >= stream_threshold {
+                    // Coalesce conn + stream WINDOW_UPDATE into a single
+                    // contiguous write + flush, and only deduct the counters
+                    // once `write_all` has queued the bytes.
+                    let conn_inc = self.conn_unacked_recv.min(0x7FFF_FFFF);
+                    let stream_inc = stream_pending.min(0x7FFF_FFFF);
+                    let mut buf = [0u8; 26];
+                    let mut used = 0usize;
+                    if conn_inc > 0 {
+                        let f = frame::WindowUpdateFrame {
+                            increment_size: conn_inc,
+                            stream_id: 0,
+                        }
+                        .to_bytes();
+                        buf[used..used + 13].copy_from_slice(&f);
+                        used += 13;
                     }
-                    .serialize();
-                    let stream = frame::WindowUpdateFrame {
-                        increment_size: len,
-                        stream_id,
+                    if stream_inc > 0 {
+                        let f = frame::WindowUpdateFrame {
+                            increment_size: stream_inc,
+                            stream_id,
+                        }
+                        .to_bytes();
+                        buf[used..used + 13].copy_from_slice(&f);
+                        used += 13;
                     }
-                    .serialize();
-                    self.inner.write_all(&conn).await?;
-                    self.inner.write_all(&stream).await?;
-                    self.inner.flush().await?;
+                    if used > 0 {
+                        self.inner.write_all(&buf[..used]).await?;
+                        self.conn_unacked_recv = self.conn_unacked_recv.saturating_sub(conn_inc);
+                        if stream_inc > 0
+                            && let Some(rem) = self.stream_unacked_recv.get_mut(&stream_id)
+                        {
+                            *rem = rem.saturating_sub(stream_inc);
+                            if *rem == 0 {
+                                self.stream_unacked_recv.remove(&stream_id);
+                            }
+                        }
+                        self.inner.flush().await?;
+                    }
                 }
             }
+            frame::Frame::Unknown {
+                frame_type,
+                stream_id,
+                ..
+            } => {
+                debug!("Ignoring HTTP/2 frame type 0x{frame_type:02x} on stream {stream_id}");
+            }
             _ => {
-                // SETTINGS ack / HEADERS — nothing to do.
+                // SETTINGS ack / PING ack / HEADERS — nothing to do.
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame::{
+        DataFrame, Frame, HttpFrame, PingFrame, Setting, SettingsFrame, WindowUpdateFrame,
+    };
+
+    /// Read a single complete HTTP/2 frame from the peer half of a duplex stream.
+    async fn read_peer_frame<R: AsyncReadExt + Unpin>(peer: &mut R) -> Frame {
+        let mut hdr = [0u8; 9];
+        peer.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]) as usize;
+        let mut buf = Vec::with_capacity(9 + len);
+        buf.extend_from_slice(&hdr);
+        buf.resize(9 + len, 0);
+        peer.read_exact(&mut buf[9..]).await.unwrap();
+        let (frame, consumed) = Frame::parse(&buf).unwrap().unwrap();
+        assert_eq!(consumed, buf.len());
+        frame
+    }
+
+    async fn read_magic<R: AsyncReadExt + Unpin>(peer: &mut R) {
+        let mut magic = [0u8; 24];
+        peer.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, HTTP2_MAGIC);
+    }
+
+    #[test]
+    fn frame_parse_masks_reserved_bits_ignores_unknown_settings_and_frames() {
+        // 1) Stream ID reserved high bit (0x8000_0003 -> 3) & PADDED DATA.
+        let padded_data = [
+            0x00, 0x00, 0x06, // len = 6 (1 pad len + 3 data + 2 pad)
+            0x00, // DATA
+            0x09, // END_STREAM | PADDED
+            0x80, 0x00, 0x00, 0x03, // stream_id with reserved bit set
+            0x02, // pad_len = 2
+            b'a', b'b', b'c', 0x00, 0x00,
+        ];
+        let (frame, n) = Frame::parse(&padded_data).unwrap().unwrap();
+        assert_eq!(n, padded_data.len());
+        match frame {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, 3);
+                assert_eq!(d.payload, b"abc");
+                assert_eq!(d.wire_len, 6);
+                assert!(d.end_stream);
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+
+        // 2) WINDOW_UPDATE reserved high bit on both stream_id and increment.
+        let wu = [
+            0x00, 0x00, 0x04, 0x08, 0x00, 0x80, 0x00, 0x00, 0x05, 0x80, 0x00, 0x04, 0x00,
+        ];
+        let (frame, _) = Frame::parse(&wu).unwrap().unwrap();
+        match frame {
+            Frame::WindowUpdate(w) => {
+                assert_eq!(w.stream_id, 5);
+                assert_eq!(w.increment_size, 1024);
+            }
+            other => panic!("expected WindowUpdate, got {other:?}"),
+        }
+
+        // 3) SETTINGS with unknown parameters (0x01, 0x05, 0x08) ignored cleanly.
+        let settings = [
+            0x00, 0x00, 0x18, // 4 entries * 6 = 24 bytes
+            0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x10,
+            0x00, // unknown 0x01
+            0x00, 0x04, 0x00, 0x01, 0x00, 0x00, // InitialWindowSize(65536)
+            0x00, 0x05, 0x00, 0x00, 0x40, 0x00, // unknown 0x05
+            0x00, 0x08, 0x00, 0x00, 0x00, 0x01, // unknown 0x08
+        ];
+        let (frame, _) = Frame::parse(&settings).unwrap().unwrap();
+        match frame {
+            Frame::Settings(s) => {
+                assert_eq!(s.settings.len(), 1);
+                assert!(matches!(s.settings[0], Setting::InitialWindowSize(65536)));
+            }
+            other => panic!("expected Settings, got {other:?}"),
+        }
+
+        // 4) PRIORITY (0x02) and extension frame (0xfe) parse as Unknown.
+        let priority = [
+            0x00, 0x00, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 16,
+        ];
+        assert!(matches!(
+            Frame::parse(&priority).unwrap().unwrap().0,
+            Frame::Unknown {
+                frame_type: 0x02,
+                stream_id: 1,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pump_auto_replies_to_ping_and_ignores_unknown_frames() {
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        let ping = PingFrame {
+            data: *b"12345678",
+            ack: false,
+        }
+        .serialize();
+        let unknown = [0x00, 0x00, 0x02, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 1, 2];
+        let data = DataFrame {
+            stream_id: 1,
+            payload: b"hello".to_vec(),
+            wire_len: 5,
+            end_stream: false,
+        }
+        .serialize();
+        peer_io.write_all(&ping).await.unwrap();
+        peer_io.write_all(&unknown).await.unwrap();
+        peer_io.write_all(&data).await.unwrap();
+
+        let got = client.read(1).await.unwrap();
+        assert_eq!(got, b"hello");
+
+        let reply = read_peer_frame(&mut peer_io).await;
+        match reply {
+            Frame::Ping(p) => {
+                assert!(p.ack);
+                assert_eq!(&p.data, b"12345678");
+            }
+            other => panic!("expected PING ACK, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_slices_to_small_peer_initial_window_without_deadlocking() {
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        // Peer advertises InitialWindowSize = 4096 (< MAX_FRAME_SIZE 16384).
+        let peer_settings = SettingsFrame {
+            settings: vec![Setting::InitialWindowSize(4096)],
+            stream_id: 0,
+            flags: 0,
+        }
+        .serialize();
+        peer_io.write_all(&peer_settings).await.unwrap();
+        // Trigger SETTINGS processing via pump.
+        client.pump().await.unwrap();
+        let ack = read_peer_frame(&mut peer_io).await;
+        assert!(matches!(ack, Frame::Settings(s) if s.flags == 1));
+
+        let payload = vec![0x5au8; 10_000];
+        let expected = payload.clone();
+        let send_task = tokio::spawn(async move {
+            client.send(payload, 1).await.unwrap();
+            client
+        });
+
+        let mut received = Vec::new();
+        while received.len() < expected.len() {
+            match read_peer_frame(&mut peer_io).await {
+                Frame::Data(d) => {
+                    assert!(
+                        d.payload.len() <= 4096,
+                        "frame exceeded peer InitialWindowSize: {}",
+                        d.payload.len()
+                    );
+                    received.extend_from_slice(&d.payload);
+                    if received.len() < expected.len() {
+                        let wu = WindowUpdateFrame {
+                            increment_size: d.payload.len() as u32,
+                            stream_id: 1,
+                        }
+                        .to_bytes();
+                        peer_io.write_all(&wu).await.unwrap();
+                    }
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        send_task.await.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn send_times_out_when_peer_withholds_window_update() {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+        client.set_flow_control_timeout(Duration::from_millis(50));
+
+        // 70_000 > default 65_535 window; peer never sends WINDOW_UPDATE.
+        let err = client.send(vec![0u8; 70_000], 1).await.unwrap_err();
+        match err {
+            IdeviceError::Socket(io) => assert_eq!(io.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected Socket(TimedOut), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn window_update_coalesces_to_threshold_and_skips_closed_stream() {
+        let (client_io, mut peer_io) = tokio::io::duplex(1024 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        // Match RemoteXpcClient::do_handshake (1 MiB window -> 256 KiB threshold).
+        client
+            .set_settings(vec![Setting::InitialWindowSize(1_048_576)], 0)
+            .await
+            .unwrap();
+        client.window_update(983_041, 0).await.unwrap();
+        let _ = read_peer_frame(&mut peer_io).await; // SETTINGS
+        let _ = read_peer_frame(&mut peer_io).await; // initial conn WINDOW_UPDATE
+
+        // Send 15 * 16 KiB = 240 KiB (< 256 KiB threshold) on stream 3.
+        let chunk = vec![0x11u8; 16 * 1024];
+        for _ in 0..15 {
+            let f = DataFrame {
+                stream_id: 3,
+                payload: chunk.clone(),
+                wire_len: chunk.len() as u32,
+                end_stream: false,
+            }
+            .serialize();
+            peer_io.write_all(&f).await.unwrap();
+            assert_eq!(client.read(3).await.unwrap().len(), 16 * 1024);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), read_peer_frame(&mut peer_io))
+                .await
+                .is_err(),
+            "must not emit WINDOW_UPDATE before 256 KiB threshold"
+        );
+
+        // 16th frame crosses 256 KiB -> emits exactly 1 conn + 1 stream WINDOW_UPDATE.
+        let f = DataFrame {
+            stream_id: 3,
+            payload: chunk.clone(),
+            wire_len: chunk.len() as u32,
+            end_stream: false,
+        }
+        .serialize();
+        peer_io.write_all(&f).await.unwrap();
+        assert_eq!(client.read(3).await.unwrap().len(), 16 * 1024);
+
+        match read_peer_frame(&mut peer_io).await {
+            Frame::WindowUpdate(w) => {
+                assert_eq!(w.stream_id, 0);
+                assert_eq!(w.increment_size, 256 * 1024);
+            }
+            other => panic!("expected conn WINDOW_UPDATE, got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::WindowUpdate(w) => {
+                assert_eq!(w.stream_id, 3);
+                assert_eq!(w.increment_size, 256 * 1024);
+            }
+            other => panic!("expected stream WINDOW_UPDATE, got {other:?}"),
+        }
+
+        // Now send 256 KiB on stream 5 ending with END_STREAM: only conn
+        // WINDOW_UPDATE should be emitted (no stream update on closed stream).
+        for i in 0..16 {
+            let f = DataFrame {
+                stream_id: 5,
+                payload: chunk.clone(),
+                wire_len: chunk.len() as u32,
+                end_stream: i == 15,
+            }
+            .serialize();
+            peer_io.write_all(&f).await.unwrap();
+            assert_eq!(client.read(5).await.unwrap().len(), 16 * 1024);
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::WindowUpdate(w) => {
+                assert_eq!(w.stream_id, 0);
+                assert_eq!(w.increment_size, 256 * 1024);
+            }
+            other => panic!("expected conn WINDOW_UPDATE on END_STREAM, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), read_peer_frame(&mut peer_io))
+                .await
+                .is_err(),
+            "must not emit stream WINDOW_UPDATE after END_STREAM"
+        );
+    }
+
+    #[test]
+    fn rejects_stream_zero_data_and_rst_stream() {
+        let data0 = DataFrame {
+            stream_id: 0,
+            payload: b"hi".to_vec(),
+            wire_len: 2,
+            end_stream: false,
+        }
+        .serialize();
+        assert!(matches!(
+            Frame::parse(&data0),
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
+
+        // RST_STREAM (type 0x03), length 4, stream_id 0, error code 0.
+        let rst0 = [0x00, 0x00, 0x04, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            Frame::parse(&rst0),
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_window_update_overflow() {
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        // Default conn send window is 65_535; adding 0x7FFF_FFFF overflows 2^31 - 1.
+        let wu = WindowUpdateFrame {
+            increment_size: 0x7FFF_FFFF,
+            stream_id: 0,
+        }
+        .to_bytes();
+        peer_io.write_all(&wu).await.unwrap();
+        assert!(matches!(
+            client.read(1).await,
+            Err(IdeviceError::UnexpectedResponse(_))
+        ));
     }
 }

@@ -28,12 +28,30 @@ impl Status {
     }
 }
 
-#[derive(Debug, Default)]
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
 struct State {
     status: Status,
     authenticated: bool,
     retry_after: Option<Instant>,
+    connect_timeout: Duration,
+    retry_backoff: Duration,
     sockets: Vec<Weak<TcpStream>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            status: Status::Open,
+            authenticated: false,
+            retry_after: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            retry_backoff: DEFAULT_RETRY_BACKOFF,
+            sockets: Vec::new(),
+        }
+    }
 }
 
 #[cfg(any(feature = "usbmuxd", feature = "tcp"))]
@@ -58,6 +76,18 @@ impl NetworkSession {
         self.0.lock().unwrap().status == Status::IdentityFailed
     }
 
+    /// Override the TCP connect timeout used for off-tunnel network dials
+    /// (default: 10 seconds).
+    pub fn set_connect_timeout(&self, timeout: Duration) {
+        self.0.lock().unwrap().connect_timeout = timeout;
+    }
+
+    /// Override the backoff window applied after a pre-TLS refusal on an
+    /// unauthenticated network attachment (default: 30 seconds).
+    pub fn set_retry_backoff(&self, backoff: Duration) {
+        self.0.lock().unwrap().retry_backoff = backoff;
+    }
+
     pub fn disconnect(&self) {
         self.close(Status::Disconnected);
     }
@@ -76,7 +106,8 @@ impl NetworkSession {
     pub(crate) fn defer_retry(&self) {
         let mut state = self.0.lock().unwrap();
         if !state.authenticated {
-            state.retry_after = Some(Instant::now() + Duration::from_secs(30));
+            let backoff = state.retry_backoff;
+            state.retry_after = Some(Instant::now() + backoff);
         }
     }
 
@@ -108,9 +139,21 @@ impl NetworkSession {
         &self,
         address: std::net::SocketAddr,
     ) -> Result<Box<dyn crate::ReadWrite>, IdeviceError> {
-        self.0.lock().unwrap().check()?;
-        let socket = tokio::net::TcpStream::connect(address).await?;
+        let connect_timeout = {
+            let state = self.0.lock().unwrap();
+            state.check()?;
+            state.connect_timeout
+        };
+        let socket = crate::time::timeout(connect_timeout, tokio::net::TcpStream::connect(address))
+            .await
+            .map_err(|_| {
+                IdeviceError::Socket(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("TCP connect to {address} timed out after {connect_timeout:?}"),
+                ))
+            })??;
         socket.set_nodelay(true)?;
+        configure_tcp_liveness(&socket);
         let socket = socket.into_std()?;
         let shutdown_handle = Arc::new(socket.try_clone()?);
         let stream = tokio::net::TcpStream::from_std(socket)?;
@@ -126,6 +169,40 @@ impl NetworkSession {
         }))
     }
 }
+
+/// Enable TCP keepalive probes (and Linux `TCP_USER_TIMEOUT`) on wireless
+/// sockets so a silent peer disappearance (iPhone leaving Wi-Fi or sleeping)
+/// surfaces in ~30s instead of hanging for hours on half-open sockets.
+#[cfg(all(any(feature = "usbmuxd", feature = "tcp"), not(target_arch = "wasm32")))]
+fn configure_tcp_liveness(socket: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "cygwin",
+        target_os = "fuchsia",
+        target_os = "linux",
+    ))]
+    let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+}
+
+#[cfg(all(any(feature = "usbmuxd", feature = "tcp"), target_arch = "wasm32"))]
+fn configure_tcp_liveness(_socket: &tokio::net::TcpStream) {}
 
 #[cfg(any(feature = "usbmuxd", feature = "tcp"))]
 mod io {
@@ -208,5 +285,13 @@ mod tests {
         // Identity failure still revokes an authenticated session immediately.
         session.reject_identity();
         assert!(session.identity_failed());
+    }
+
+    #[test]
+    fn retry_backoff_is_configurable() {
+        let session = NetworkSession::default();
+        session.set_retry_backoff(Duration::ZERO);
+        session.defer_retry();
+        assert!(!session.is_retry_deferred());
     }
 }

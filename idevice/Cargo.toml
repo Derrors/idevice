@@ -44,9 +44,12 @@ futures = { version = "0.3", optional = true }
 async-stream = { version = "0.3.6", optional = true }
 
 sha2 = { version = "0.10", optional = true, features = ["oid"] }
+sha2_011 = { package = "sha2", version = "0.11.3", optional = true, features = [
+  "oid",
+] }
 
-rsa = { version = "0.9", optional = true, features = ["sha2"] }
-x509-cert = { version = "0.2", optional = true, features = [
+rsa = { version = "0.10", optional = true, features = ["pkcs1v15"] }
+x509-cert = { version = "0.3", optional = true, features = [
   "builder",
   "pem",
 ], default-features = false }
@@ -82,6 +85,7 @@ libc = "0.2"
 # Rejected by tokio on wasm32-unknown-unknown.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["fs"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # wasm32-unknown-unknown: forward `js` / `wasm_js` features through to the
 # transitive `getrandom` crates so Web Crypto is used for randomness. The
@@ -190,7 +194,7 @@ location_simulation = []
 pair = [
   "chrono/default",
   "tokio/time",
-  "dep:sha2",
+  "dep:sha2_011",
   "dep:rsa",
   "dep:x509-cert",
   "dep:web-time",
@@ -227,7 +231,6 @@ remote_pairing = [
   "dep:hmac",
   "dep:sha1",
   "dep:sha2",
-  "dep:rsa",
 ]
 restore = [
   "tss",
@@ -247,7 +250,8 @@ restore_recovery = ["restore"]
 restore_service = ["xpc"]
 rsd = ["xpc"]
 screenshotr = []
-syslog_relay = ["dep:bytes", "dep:chrono", "dep:uuid"]
+os_trace_relay = ["dep:chrono", "dep:uuid"]
+syslog_relay = ["dep:bytes", "os_trace_relay"]
 tcp = ["tokio/net"]
 tunnel_tcp_stack = ["dep:jktcp"]
 tunnel_mtu_probe = ["core_device_proxy"]
@@ -302,6 +306,7 @@ full = [
   "rsd",
   "screenshotr",
   "springboardservices",
+  "os_trace_relay",
   "syslog_relay",
   "tcp",
   "tunnel_tcp_stack",

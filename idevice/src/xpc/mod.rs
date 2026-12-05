@@ -186,7 +186,7 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
                     && let Some(inner) = msg.message
                     && !inner.as_dictionary().is_some_and(|d| d.is_empty())
                 {
-                    return Ok(inner.to_plist());
+                    return Ok(inner.into_plist());
                 }
             }
             let (channel, chunk) = self.h2_client.read_any(&CHANNELS).await?;
@@ -226,7 +226,7 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
                         {
                             continue;
                         }
-                        return Ok(inner.to_plist());
+                        return Ok(inner.into_plist());
                     }
                     None => continue,
                 },
@@ -294,9 +294,13 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
                 // flags at [4..8] – not needed to compute size
                 let body_len = u64::from_le_bytes([
                     buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-                ]) as usize;
-
-                let wrapper_len = 24 + body_len;
+                ]);
+                let Some(wrapper_len) = usize::try_from(body_len)
+                    .ok()
+                    .and_then(|n| 24usize.checked_add(n))
+                else {
+                    return (buf, false);
+                };
                 if buf.len() < wrapper_len {
                     // Incomplete wrapper (shouldn’t happen with your read API), keep as-is.
                     return (buf, false);
