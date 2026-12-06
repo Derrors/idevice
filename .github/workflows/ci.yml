@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Exact idevice feature set consumed by Derrors/iphone-control (ring backend, no aws-lc)
@@ -33,27 +33,37 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # Pin toolchain to match iphone-control so upstream clippy lint additions
+      # do not break CI without code changes.
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-linux-stable
+          key: ci-linux-1.99.1
 
       - name: Check formatting
         run: cargo fmt -- --check
 
+      # `--lib` skips doctests intentionally: 23 upstream jkcoxson doctest examples
+      # do not compile on master (tracked as known debt).
       - name: Test idevice (iphone-control feature set)
         run: |
           cargo test -p idevice --lib --locked \
             --no-default-features \
             --features "${IPHONE_CONTROL_FEATURES}"
 
+      - name: Test idevice (ring + full)
+        run: |
+          cargo test -p idevice --lib --locked \
+            --no-default-features \
+            --features "ring,full"
+
       - name: Clippy idevice (ring + full)
         run: |
-          cargo clippy -p idevice --lib --tests --locked \
+          cargo clippy -p idevice --all-targets --locked \
             --no-default-features \
             --features "ring,full" \
             -- -D warnings
