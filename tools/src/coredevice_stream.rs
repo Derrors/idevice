@@ -8,8 +8,8 @@
 use idevice::{
     ReadWrite, RsdService,
     core_device::{
-        CallInfoBlob, DisplayServiceClient, build_screen_audio_offer, build_screen_video_offer,
-        build_start_audio_parameters, build_start_video_parameters,
+        CallInfoBlob, DEFAULT_SCREEN_VIDEO_BITRATE, DisplayServiceClient, build_screen_audio_offer,
+        build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
     },
     rsd::RsdHandshake,
     tcp::handle::{AdapterHandle, UdpSocketHandle},
@@ -102,8 +102,9 @@ pub async fn start_screen_media_stream(
     // SSRC declared in the offer (field 5.1); must match the RTCP sender SSRC if
     // sending feedback. This tool doesn't send RTCP, so any value works.
     let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let offer = build_screen_video_offer(&call_id, &call_info, our_ssrc)
-        .map_err(|e| format!("video offer build failed: {e:?}"))?;
+    let offer =
+        build_screen_video_offer(&call_id, &call_info, our_ssrc, DEFAULT_SCREEN_VIDEO_BITRATE)
+            .map_err(|e| format!("video offer build failed: {e:?}"))?;
     let params = build_start_video_parameters(
         &receiver_ip,
         receiver_port,

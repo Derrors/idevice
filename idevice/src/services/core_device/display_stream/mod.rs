@@ -25,8 +25,8 @@ pub use client::{
 };
 pub use hevc::HevcDepacketizer;
 pub use negotiation::{
-    CallInfoBlob, MediaNegotiationBlob, build_screen_audio_offer, build_screen_video_offer,
-    parse_answer_media_blob,
+    CallInfoBlob, DEFAULT_SCREEN_VIDEO_BITRATE, MediaNegotiationBlob, build_screen_audio_offer,
+    build_screen_video_offer, parse_answer_media_blob,
 };
 pub use rtcp::{
     ReportBlock, SenderReport, build_fir, build_frame_ack, build_keyframe_request, build_liveness,
