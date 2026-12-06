@@ -82,11 +82,16 @@ impl InstallationProxyClient {
     /// - The service returns an error
     ///
     /// # Example
-    /// ```rust
-    /// let apps = client.get_apps(Some("User".to_string()), None).await?;
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::installation_proxy::InstallationProxyClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
+    /// let apps = client.get_apps(Some("User"), None).await?;
     /// for (bundle_id, info) in apps {
     ///     println!("{}: {:?}", bundle_id, info);
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_apps(
         &mut self,

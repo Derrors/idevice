@@ -47,17 +47,21 @@ jobs:
       - name: Check formatting
         run: cargo fmt -- --check
 
-      # `--lib` skips doctests intentionally: 23 upstream jkcoxson doctest examples
-      # do not compile on master (tracked as known debt).
       - name: Test idevice (iphone-control feature set)
         run: |
           cargo test -p idevice --lib --locked \
+            --no-default-features \
+            --features "${IPHONE_CONTROL_FEATURES}"
+          cargo test -p idevice --doc --locked \
             --no-default-features \
             --features "${IPHONE_CONTROL_FEATURES}"
 
       - name: Test idevice (ring + full)
         run: |
           cargo test -p idevice --lib --locked \
+            --no-default-features \
+            --features "ring,full"
+          cargo test -p idevice --doc --locked \
             --no-default-features \
             --features "ring,full"
 

@@ -85,7 +85,7 @@ pub struct SignalResponse {
 
 /// Icon data is in a proprietary format.
 ///
-/// ```
+/// ```text
 /// 0000: 06 00 00 00 40 06 00 00 00 00 00 00 01 00 00 00 - header
 /// 0010: 00 00 a0 41 00 00 a0 41 00 00 00 00 00 00 00 00 - width x height as float
 /// 0020: 00 00 a0 41 00 00 a0 41 00 00 00 00 00 00 00 00 - wdith x height (again?)

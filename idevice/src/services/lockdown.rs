@@ -111,9 +111,14 @@ impl LockdownClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
-    /// let device_name = client.get_value("DeviceName").await?;
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::lockdown::LockdownClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
+    /// let device_name = client.get_value(Some("DeviceName"), None).await?;
     /// println!("Device name: {:?}", device_name);
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_value(
         &mut self,
@@ -149,8 +154,19 @@ impl LockdownClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
-    /// client.set_value("EnableWifiDebugging", true.into(), Some("com.apple.mobile.wireless_lockdown".to_string())).await?;
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::lockdown::LockdownClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
+    /// client
+    ///     .set_value(
+    ///         "EnableWifiDebugging",
+    ///         true.into(),
+    ///         Some("com.apple.mobile.wireless_lockdown"),
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn set_value(
         &mut self,

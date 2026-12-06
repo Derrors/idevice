@@ -6,32 +6,26 @@
 //!
 //! # Example
 //! ```rust,no_run
-//! #[tokio::main]
-//! async fn main() -> Result<(), IdeviceError> {
-//!     // Create base client (implementation specific)
-//!     let mut client = RemoteServerClient::new(your_transport);
+//! use idevice::{
+//!     IdeviceError, ReadWrite,
+//!     dvt::{location_simulation::LocationSimulationClient, remote_server::RemoteServerClient},
+//! };
 //!
-//!     // Create process control client
-//!     let mut process_control = ProcessControlClient::new(&mut client).await?;
+//! # async fn example<R: ReadWrite + 'static>(your_transport: R) -> Result<(), IdeviceError> {
+//! // Create base client (implementation specific)
+//! let mut client = RemoteServerClient::new(your_transport);
 //!
-//!     // Launch an app
-//!     let pid = process_control.launch_app(
-//!         "com.example.app",
-//!         None,       // Environment variables
-//!         None,       // Arguments
-//!         false,      // Start suspended
-//!         true        // Kill existing
-//!     ).await?;
-//!     println!("Launched app with PID: {}", pid);
+//! // Create location simulation client
+//! let mut location = LocationSimulationClient::new(&mut client).await?;
 //!
-//!     // Disable memory limits
-//!     process_control.disable_memory_limit(pid).await?;
+//! // Simulate a GPS location
+//! location.set(37.3346, -122.0090).await?;
 //!
-//!     // Kill the app
-//!     process_control.kill_app(pid).await?;
+//! // Clear the simulated location
+//! location.clear().await?;
 //!
-//!     Ok(())
-//! }
+//! Ok(())
+//! # }
 //! ```
 
 use plist::Value;

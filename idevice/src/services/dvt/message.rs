@@ -22,41 +22,43 @@
 //! ```
 //!
 //! # Example
-//! ```rust,no_run
+//! ```rust
 //! use plist::Value;
-//! use your_crate::IdeviceError;
-//! use your_crate::dvt::message::{Message, MessageHeader, PayloadHeader, AuxValue};
+//! use idevice::IdeviceError;
+//! use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), IdeviceError> {
 //! // Create a new message
 //! let header = MessageHeader::new(
-//!     1,      // fragment_id
-//!     1,      // fragment_count  
+//!     0,      // fragment_id (0-indexed)
+//!     1,      // fragment_count
 //!     123,    // identifier
 //!     0,      // conversation_index
 //!     42,     // channel
-//!     true    // expects_reply
+//!     true,   // expects_reply
 //! );
 //!
 //! let message = Message::new(
 //!     header,
 //!     PayloadHeader::method_invocation(),
-//!     Some(AuxValue::from_values(vec![
+//!     Some(Aux::from_values(vec![
 //!         AuxValue::String("param".into()),
 //!         AuxValue::U32(123),
 //!     ])),
-//!     Some(Value::String("data".into()))
+//!     Some(Value::String("data".into())),
 //! );
 //!
 //! // Serialize message
 //! let bytes = message.serialize();
 //!
 //! // Deserialize message (from async reader)
-//! # let mut reader = &bytes[..];
+//! let mut reader = &bytes[..];
 //! let deserialized = Message::from_reader(&mut reader).await?;
+//! assert_eq!(deserialized.data, Some(Value::String("data".into())));
 //! # Ok(())
 //! # }
+//! ```
 
 use plist::Value;
 use std::io::{Cursor, Read};

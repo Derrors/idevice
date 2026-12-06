@@ -71,9 +71,14 @@ impl MisagentClient {
     /// - Installation is not permitted
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::misagent::MisagentClient,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let profile_data = std::fs::read("profile.mobileprovision")?;
     /// client.install(profile_data).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn install(&mut self, profile: Vec<u8>) -> Result<(), IdeviceError> {
         let req = crate::plist!({
@@ -125,8 +130,13 @@ impl MisagentClient {
     /// - Removal is not permitted
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::misagent::MisagentClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
     /// client.remove("asdf").await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn remove(&mut self, id: &str) -> Result<(), IdeviceError> {
         let req = crate::plist!({
@@ -174,11 +184,16 @@ impl MisagentClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::misagent::MisagentClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
     /// let profiles = client.copy_all().await?;
     /// for profile in profiles {
     ///     println!("Profile size: {} bytes", profile.len());
     /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn copy_all(&mut self) -> Result<Vec<Vec<u8>>, IdeviceError> {
         let req = crate::plist!({
