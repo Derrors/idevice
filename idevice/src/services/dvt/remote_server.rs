@@ -16,10 +16,10 @@
 //!
 //! # Example
 //! ```rust,no_run
-//! use std::sync::Arc;
 //! use tokio::net::TcpStream;
-//! use your_crate::{ReadWrite, IdeviceError};
-//! use your_crate::instruments::RemoteServerClient;
+//! use idevice::IdeviceError;
+//! use idevice::dvt::message::AuxValue;
+//! use idevice::dvt::remote_server::RemoteServerClient;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), IdeviceError> {
@@ -37,13 +37,12 @@
 //!         0,
 //!         Some("someMethod"),
 //!         Some(vec![AuxValue::String("param".into())]),
-//!         true
+//!         true,
 //!     ).await?;
 //!
 //!     // Read response
 //!     let response = client.read_message(0).await?;
 //!     println!("Got response: {:?}", response);
-//!
 //!
 //!     Ok(())
 //! }

@@ -62,11 +62,17 @@ impl TSSRequest {
     /// - Apple returns a non-success status
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(board_id: u64, chip_id: u64) -> Result<(), idevice::IdeviceError> {
+    /// use idevice::tss::TSSRequest;
+    ///
     /// let mut request = TSSRequest::new();
     /// request.insert("ApBoardID", board_id);
     /// request.insert("ApChipID", chip_id);
     /// let response = request.send().await?;
+    /// # let _ = response;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn send(&self) -> Result<plist::Value, IdeviceError> {
         debug!(

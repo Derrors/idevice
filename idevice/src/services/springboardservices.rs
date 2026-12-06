@@ -70,9 +70,14 @@ impl SpringBoardServicesClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::springboardservices::SpringBoardServicesClient,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let icon_data = client.get_icon_pngdata("com.apple.Maps".to_string()).await?;
     /// std::fs::write("maps_icon.png", icon_data)?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_icon_pngdata(
         &mut self,
@@ -110,12 +115,18 @@ impl SpringBoardServicesClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     provider: &dyn idevice::provider::IdeviceProvider,
+    /// # ) -> Result<(), idevice::IdeviceError> {
+    /// use idevice::IdeviceService;
     /// use idevice::services::springboardservices::SpringBoardServicesClient;
     ///
-    /// let mut client = SpringBoardServicesClient::connect(&provider).await?;
+    /// let mut client = SpringBoardServicesClient::connect(provider).await?;
     /// let icon_state = client.get_icon_state(None).await?;
     /// println!("Icon state: {:?}", icon_state);
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Notes
@@ -165,17 +176,23 @@ impl SpringBoardServicesClient {
     /// - The device rejects the new layout
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     provider: &dyn idevice::provider::IdeviceProvider,
+    /// # ) -> Result<(), idevice::IdeviceError> {
+    /// use idevice::IdeviceService;
     /// use idevice::services::springboardservices::SpringBoardServicesClient;
     ///
-    /// let mut client = SpringBoardServicesClient::connect(&provider).await?;
-    /// let mut icon_state = client.get_icon_state(None).await?;
+    /// let mut client = SpringBoardServicesClient::connect(provider).await?;
+    /// let icon_state = client.get_icon_state(None).await?;
     ///
     /// // Modify the icon state (e.g., swap two icons)
     /// // ... modify icon_state ...
     ///
     /// client.set_icon_state(icon_state).await?;
     /// println!("Icon state updated successfully");
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Notes    
@@ -237,9 +254,14 @@ impl SpringBoardServicesClient {
     /// - The image is malformed/corupted
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::springboardservices::SpringBoardServicesClient,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let wallpaper = client.get_home_screen_wallpaper_preview_pngdata().await?;
     /// std::fs::write("home.png", wallpaper)?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_home_screen_wallpaper_preview_pngdata(
         &mut self,
@@ -273,9 +295,14 @@ impl SpringBoardServicesClient {
     /// - The image is malformed/corupted
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::springboardservices::SpringBoardServicesClient,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let wallpaper = client.get_lock_screen_wallpaper_preview_pngdata().await?;
     /// std::fs::write("lock.png", wallpaper)?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_lock_screen_wallpaper_preview_pngdata(
         &mut self,
@@ -309,9 +336,14 @@ impl SpringBoardServicesClient {
     /// - The response format is unexpected
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::springboardservices::SpringBoardServicesClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
     /// let orientation = client.get_interface_orientation().await?;
     /// println!("Device orientation: {:?}", orientation);
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_interface_orientation(
         &mut self,
@@ -353,9 +385,14 @@ impl SpringBoardServicesClient {
     /// - The response is malformed
     ///
     /// # Example
-    /// ```rust
+    /// ```rust,no_run
+    /// # async fn example(
+    /// #     client: &mut idevice::springboardservices::SpringBoardServicesClient,
+    /// # ) -> Result<(), idevice::IdeviceError> {
     /// let metrics = client.get_homescreen_icon_metrics().await?;
     /// println!("{:?}", metrics);
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn get_homescreen_icon_metrics(&mut self) -> Result<plist::Dictionary, IdeviceError> {
         let req = crate::plist!({

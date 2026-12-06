@@ -8,9 +8,8 @@
 /// feature of XPC.
 ///
 /// ```
-/// # use my_crate::xpc; // Replace with your crate name
-/// # use my_crate::xpc_macro::*;
-/// #
+/// use idevice::xpc;
+///
 /// let value = xpc!({
 ///     "message": "hello",
 ///     "is_reply": true,
@@ -21,6 +20,7 @@
 ///         "metadata": null // Becomes an empty string
 ///     }
 /// });
+/// # assert!(value.as_dictionary().is_some());
 /// ```
 ///
 /// ### Interpolation
@@ -28,9 +28,8 @@
 /// Any interpolated value must implement the `XpcConvertible` trait.
 ///
 /// ```
-/// # use my_crate::xpc;
-/// # use my_crate::xpc_macro::*;
-/// #
+/// use idevice::xpc;
+///
 /// let user_id = 1001u64;
 /// let is_admin = false;
 ///
@@ -39,6 +38,7 @@
 ///     "is_admin": is_admin,
 ///     "permissions": ["read", "write"],
 /// });
+/// # assert!(request.as_dictionary().is_some());
 /// ```
 ///
 /// ### Optional Fields and Merging
@@ -46,9 +46,8 @@
 /// using `:<` for cleaner construction of complex objects.
 ///
 /// ```
-/// # use my_crate::xpc;
-/// # use my_crate::xpc_macro::*;
-/// #
+/// use idevice::xpc;
+///
 /// let maybe_tag: Option<&str> = Some("important");
 /// let base_config = xpc!({ "timeout": 5000u64 });
 ///
@@ -57,6 +56,7 @@
 ///     "tag":? maybe_tag,
 ///     :< base_config,
 /// });
+/// # assert!(message.as_dictionary().is_some());
 /// ```
 #[macro_export]
 macro_rules! xpc {

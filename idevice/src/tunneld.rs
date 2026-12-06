@@ -42,13 +42,20 @@ pub struct TunneldDevice {
 /// - JSON parsing fails
 ///
 /// # Example
-/// ```rust
+/// ```rust,no_run
+/// # async fn example() -> Result<(), idevice::IdeviceError> {
+/// use std::net::{IpAddr, SocketAddr};
+/// use std::str::FromStr;
+/// use idevice::tunneld::{DEFAULT_PORT, get_tunneld_devices};
+///
 /// let host = SocketAddr::new(IpAddr::from_str("127.0.0.1").unwrap(), DEFAULT_PORT);
 /// let devices = get_tunneld_devices(host).await?;
 /// for (udid, device) in devices {
 ///     println!("Device {} is available at {}:{}",
 ///         udid, device.tunnel_address, device.tunnel_port);
 /// }
+/// # Ok(())
+/// # }
 /// ```
 pub async fn get_tunneld_devices(
     socket: SocketAddr,
