@@ -116,6 +116,9 @@ pub const SCREEN_HEVC_FLS: &str =
 pub const NEGOTIATOR_MODE_COREDEVICE_SCREEN: i64 = 5;
 pub const NEGOTIATOR_MODE_COREDEVICE_AUDIO: i64 = 6;
 
+/// Default maximum screen video bitrate (bits/sec) advertised in CoreDevice display-stream offers.
+pub const DEFAULT_SCREEN_VIDEO_BITRATE: u32 = 6_000_000;
+
 const KEY_CALL_ID: &str = "avcMediaStreamOptionCallID";
 const KEY_MEDIA_BLOB: &str = "avcMediaStreamNegotiatorMediaBlob";
 const KEY_MODE: &str = "avcMediaStreamNegotiatorMode";
@@ -153,12 +156,17 @@ impl CallInfoBlob {
     }
 }
 
-/// Build the CoreDevice screen-sharing media blob
-pub fn build_screen_media_blob(session_id: u32, ntp_time: u64) -> Vec<u8> {
-    build_screen_media_blob_with_fls(session_id, ntp_time, SCREEN_HEVC_FLS)
+/// Build the CoreDevice screen-sharing media blob with the requested `max_bitrate` cap (bits/sec).
+pub fn build_screen_media_blob(session_id: u32, ntp_time: u64, max_bitrate: u32) -> Vec<u8> {
+    build_screen_media_blob_with_fls(session_id, ntp_time, SCREEN_HEVC_FLS, max_bitrate)
 }
 
-fn build_screen_media_blob_with_fls(session_id: u32, ntp_time: u64, hevc_fls: &str) -> Vec<u8> {
+fn build_screen_media_blob_with_fls(
+    session_id: u32,
+    ntp_time: u64,
+    hevc_fls: &str,
+    max_bitrate: u32,
+) -> Vec<u8> {
     fn format_desc(e: &mut Encoder, variant: u64) {
         e.message_field(2, |m| {
             m.uint_field(1, 1);
@@ -196,7 +204,7 @@ fn build_screen_media_blob_with_fls(session_id: u32, ntp_time: u64, hevc_fls: &s
         m.uint_field(8, 63);
         m.uint_field(12, 1);
     });
-    write_blob_tail(&mut e, ntp_time);
+    write_blob_tail(&mut e, ntp_time, max_bitrate);
     e.into_bytes()
 }
 
@@ -213,14 +221,14 @@ pub fn build_audio_media_blob(session_id: u32, ntp_time: u64) -> Vec<u8> {
         m.uint_field(5, 0);
         m.uint_field(6, 0);
     });
-    write_blob_tail(&mut e, ntp_time);
+    write_blob_tail(&mut e, ntp_time, DEFAULT_SCREEN_VIDEO_BITRATE);
     e.into_bytes()
 }
 
 /// Write the fields shared by the audio and video screen blobs: the UserAgent
 /// (field 6), field 8, the bandwidth/parameter ladder (field 9, repeated), and
 /// the trailing scalars (13 = NTP, 14, 16, 18).
-fn write_blob_tail(e: &mut Encoder, ntp_time: u64) {
+fn write_blob_tail(e: &mut Encoder, ntp_time: u64, max_bitrate: u32) {
     fn param(e: &mut Encoder, id: u64, value: u64, flags: Option<u64>) {
         e.message_field(9, |m| {
             m.uint_field(1, id);
@@ -237,7 +245,7 @@ fn write_blob_tail(e: &mut Encoder, ntp_time: u64) {
     param(e, 0, 60_000_000, Some(0x40000));
     param(e, 0, 40_000_000, Some(0x3000));
     param(e, 16, 4100, None);
-    param(e, 0, 6_000_000, Some(0x20000));
+    param(e, 0, max_bitrate as u64, Some(0x20000));
     param(e, 4, 6500, None);
     param(e, 0, 100_000_000, Some(0x100000));
     param(e, 1, 299, None);
@@ -260,6 +268,9 @@ fn zlib_compress(raw: &[u8]) -> Result<Vec<u8>, IdeviceError> {
 /// Build the full `negotiatorOffer` for a device->host screen video stream:
 /// a binary plist matching what Device Hub sends.
 ///
+/// `max_bitrate` caps the device's `TXMaxBitrate` in bits/sec (pass
+/// [`DEFAULT_SCREEN_VIDEO_BITRATE`] for the 6 Mbit/s default).
+///
 /// Keys:
 /// - `avcMediaStreamOptionCallID`        - UUID string identifying the session
 /// - `avcMediaStreamNegotiatorMediaBlob` - zlib-compressed screen media blob
@@ -270,8 +281,9 @@ pub fn build_screen_video_offer(
     call_id: &str,
     call_info: &CallInfoBlob,
     ssrc: u32,
+    max_bitrate: u32,
 ) -> Result<Vec<u8>, IdeviceError> {
-    let blob = build_screen_media_blob(ssrc, ntp_now());
+    let blob = build_screen_media_blob(ssrc, ntp_now(), max_bitrate);
     build_offer_plist(call_id, call_info, &blob, NEGOTIATOR_MODE_COREDEVICE_SCREEN)
 }
 
@@ -337,8 +349,10 @@ fn ntp_now() -> u64 {
 }
 
 impl MediaNegotiationBlob {
-    /// Build a best-effort offer for a device->host HEVC screen video stream.
-    pub fn video_offer(ssrc: u32) -> Self {
+    /// Build a best-effort offer for a device->host HEVC screen video stream with
+    /// the requested `max_bitrate` cap (bits/sec; pass [`DEFAULT_SCREEN_VIDEO_BITRATE`]
+    /// for the 6 Mbit/s default).
+    pub fn video_offer(ssrc: u32, max_bitrate: u32) -> Self {
         MediaNegotiationBlob {
             general_info: Some(GeneralInfo {
                 ntp_time: ntp_now(),
@@ -359,7 +373,7 @@ impl MediaNegotiationBlob {
                 }],
                 streams: vec![StreamGroupStream {
                     rtp_ssrc: ssrc,
-                    max_network_bitrate: 6_000_000,
+                    max_network_bitrate: max_bitrate,
                     ..Default::default()
                 }],
                 settings_u1: Some(SettingsU1 {
@@ -707,5 +721,93 @@ mod tests {
         assert_eq!(back.stream_groups.len(), 1);
         assert_eq!(back.stream_groups[0].payloads[0].rtp_payload, 100);
         assert_eq!(back.stream_groups[0].streams[0].rtp_ssrc, 0xdead_beef);
+    }
+
+    fn decode_offer_params(offer_plist: &[u8]) -> Vec<(u64, u64, Option<u64>)> {
+        let val: plist::Value = plist::from_bytes(offer_plist).unwrap();
+        let compressed = val
+            .as_dictionary()
+            .unwrap()
+            .get(KEY_MEDIA_BLOB)
+            .unwrap()
+            .as_data()
+            .unwrap();
+        let mut z = ZlibDecoder::new(compressed);
+        let mut raw = Vec::new();
+        z.read_to_end(&mut raw).unwrap();
+
+        let mut params = Vec::new();
+        let mut d = Decoder::new(&raw);
+        while let Some((field, value)) = d.next_field() {
+            if field == 9
+                && let Field::Len(sub) = value
+            {
+                let (mut id, mut val, mut flags) = (0u64, 0u64, None);
+                let mut sd = Decoder::new(sub);
+                while let Some((sf, sv)) = sd.next_field() {
+                    if let Field::Varint(n) = sv {
+                        match sf {
+                            1 => id = n,
+                            2 => val = n,
+                            3 => flags = Some(n),
+                            _ => {}
+                        }
+                    }
+                }
+                params.push((id, val, flags));
+            }
+        }
+        params
+    }
+
+    #[test]
+    fn screen_video_offer_embeds_requested_max_bitrate() {
+        let info = CallInfoBlob::default();
+        let default_offer =
+            build_screen_video_offer("CALL-1", &info, 7, DEFAULT_SCREEN_VIDEO_BITRATE).unwrap();
+        let low_offer = build_screen_video_offer("CALL-1", &info, 7, 2_000_000).unwrap();
+
+        let default_params = decode_offer_params(&default_offer);
+        let low_params = decode_offer_params(&low_offer);
+        assert_eq!(default_params.len(), low_params.len());
+
+        let tx_cap = |ps: &[(u64, u64, Option<u64>)]| -> Vec<u64> {
+            ps.iter()
+                .filter(|&&(id, _, flags)| id == 0 && flags == Some(0x20000))
+                .map(|&(_, val, _)| val)
+                .collect()
+        };
+        assert_eq!(
+            tx_cap(&default_params),
+            vec![DEFAULT_SCREEN_VIDEO_BITRATE as u64]
+        );
+        assert_eq!(tx_cap(&low_params), vec![2_000_000]);
+
+        // All other entries in the parameter ladder remain identical.
+        for (a, b) in default_params.iter().zip(low_params.iter()) {
+            if !(a.0 == 0 && a.2 == Some(0x20000)) {
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn audio_offer_keeps_default_bitrate_ladder() {
+        let info = CallInfoBlob::default();
+        let audio_offer = build_screen_audio_offer("CALL-1", &info).unwrap();
+        let params = decode_offer_params(&audio_offer);
+        assert!(params.contains(&(0, DEFAULT_SCREEN_VIDEO_BITRATE as u64, Some(0x20000))));
+    }
+
+    #[test]
+    fn video_offer_uses_requested_max_network_bitrate() {
+        let blob = MediaNegotiationBlob::video_offer(0x1234, 2_000_000);
+        let wire = blob.to_negotiator_offer().unwrap();
+        let back = MediaNegotiationBlob::from_negotiator_offer(&wire).unwrap();
+        assert_eq!(
+            back.stream_groups[0].streams[0].max_network_bitrate,
+            2_000_000
+        );
+        assert_eq!(back.stream_groups[0].streams[0].rtp_ssrc, 0x1234);
     }
 }
