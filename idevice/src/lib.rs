@@ -67,6 +67,36 @@ use tracing::{debug, trace};
 
 use crate::services::lockdown::LockdownClient;
 
+/// Reads exactly `len` bytes from `reader`, appending into `out`, without
+/// upfront-allocating `len` bytes when a peer claims a large frame and closes
+/// early.
+pub(crate) async fn read_exact_growing<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    // Cap initial reservation at 64 KiB so normal frames avoid reallocations
+    // while a peer claiming up to 64 MiB and truncating early never causes a
+    // 64 MiB allocation spike.
+    out.reserve(len.min(64 * 1024));
+    let start = out.len();
+    let read = AsyncReadExt::take(reader, len as u64)
+        .read_to_end(out)
+        .await?;
+    if read < len {
+        out.truncate(start);
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("unexpected EOF: expected {len} bytes, got {read}"),
+        ));
+    }
+    debug_assert_eq!(out.len(), start + len);
+    Ok(())
+}
+
 /// A trait combining all required characteristics for a device communication socket
 ///
 /// This serves as a convenience trait for any type that can be used as an asynchronous
@@ -619,8 +649,8 @@ impl Idevice {
             return Err(IdeviceError::UnencryptedNetworkService);
         }
         if let Some(socket) = &mut self.socket {
-            let mut buf = vec![0; len];
-            socket.read_exact(&mut buf).await?;
+            let mut buf = Vec::new();
+            read_exact_growing(socket, len, &mut buf).await?;
             Ok(buf)
         } else {
             Err(IdeviceError::NoEstablishedConnection)
@@ -713,8 +743,8 @@ impl Idevice {
                     "oversized plist response ({len} bytes)"
                 )));
             }
-            let mut buf = vec![0; len as usize];
-            socket.read_exact(&mut buf).await?;
+            let mut buf = Vec::new();
+            read_exact_growing(socket, len as usize, &mut buf).await?;
             let res: plist::Value = plist::from_bytes(&buf)?;
             Ok(res)
         } else {
@@ -1413,11 +1443,53 @@ impl IdeviceError {
 
 #[cfg(test)]
 mod error_display_tests {
-    use super::IdeviceError;
+    use super::{Idevice, IdeviceError, read_exact_growing};
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn internal_error_display_includes_detail_message() {
         let err = IdeviceError::InternalError("invalid code signature".into());
         assert_eq!(err.to_string(), "internal error: invalid code signature");
+    }
+
+    #[tokio::test]
+    async fn read_exact_growing_reads_exact_and_avoids_upfront_alloc_on_truncated_frame() {
+        let mut out = vec![0xAA];
+        read_exact_growing(&mut &b"hello world"[..], 5, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, b"\xAAhello");
+
+        // Declare 64 MiB but provide only 10 bytes before EOF: must return UnexpectedEof,
+        // restore `out` to its prior length, and never allocate anywhere near 64 MiB.
+        let mut buf = Vec::new();
+        let err = read_exact_growing(&mut &[7u8; 10][..], 64 * 1024 * 1024, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= 128 * 1024,
+            "unexpectedly large allocation for truncated frame: {}",
+            buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_plist_value_truncation_fails_with_unexpected_eof() {
+        let (client, mut server) = tokio::io::duplex(256);
+        server
+            .write_all(&(64u32 * 1024 * 1024).to_be_bytes())
+            .await
+            .unwrap();
+        server.write_all(b"short").await.unwrap();
+        drop(server);
+
+        let mut dev = Idevice::new(Box::new(client), "test");
+        let err = dev.read_plist_value().await.unwrap_err();
+        assert!(
+            matches!(err, IdeviceError::Socket(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof socket error, got {err:?}"
+        );
     }
 }

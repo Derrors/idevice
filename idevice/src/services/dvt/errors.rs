@@ -14,6 +14,8 @@ pub enum DvtError {
     DisableMemoryLimitFailed,
     #[error("invalid XCTest runner environment: {0}")]
     InvalidXCTestRunnerEnvironment(String),
+    #[error("{0}")]
+    LaunchFailed(Box<crate::utils::ns_error::NsErrorInfo>),
 }
 
 impl DvtError {
@@ -24,6 +26,7 @@ impl DvtError {
             Self::UnknownChannel(_) => 3,
             Self::DisableMemoryLimitFailed => 4,
             Self::InvalidXCTestRunnerEnvironment(_) => 5,
+            Self::LaunchFailed(_) => 6,
         }
     }
 }

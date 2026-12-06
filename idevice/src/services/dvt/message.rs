@@ -534,17 +534,17 @@ impl MessageHeader {
     }
 
     /// Returns the unique message identifier.
-    pub(crate) fn identifier(&self) -> u32 {
+    pub fn identifier(&self) -> u32 {
         self.identifier
     }
 
     /// Returns the conversation index for this message.
-    pub(crate) fn conversation_index(&self) -> u32 {
+    pub fn conversation_index(&self) -> u32 {
         self.conversation_index
     }
 
     /// Returns whether this message expects a reply.
-    pub(crate) fn expects_reply(&self) -> bool {
+    pub fn expects_reply(&self) -> bool {
         self.expects_reply
     }
 
@@ -622,8 +622,15 @@ impl Message {
     /// # Errors
     /// * Various IdeviceError variants for IO and parsing failures
     pub async fn from_reader<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, IdeviceError> {
-        const MAX_DVT_FRAGMENTS: usize = 4096;
         const MAX_DVT_MESSAGE_LEN: usize = 64 * 1024 * 1024;
+        Self::from_reader_with_limit(reader, MAX_DVT_MESSAGE_LEN).await
+    }
+
+    async fn from_reader_with_limit<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        max_len: usize,
+    ) -> Result<Self, IdeviceError> {
+        const MAX_DVT_FRAGMENTS: usize = 4096;
 
         let mut packet_data: Vec<u8> = Vec::new();
         let mut fragments_seen: usize = 0;
@@ -657,6 +664,12 @@ impl Message {
                 },
                 expects_reply: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) == 1,
             };
+            if header.magic != 0x1F3D_5B79 {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "invalid DVT message magic: 0x{:08x}",
+                    header.magic
+                )));
+            }
             if header.fragment_count == 0 || header.fragment_id >= header.fragment_count {
                 return Err(IdeviceError::UnexpectedResponse(format!(
                     "invalid DVT fragment metadata: id={} count={}",
@@ -671,15 +684,13 @@ impl Message {
             let new_total = packet_data
                 .len()
                 .checked_add(frag_len)
-                .filter(|&n| n <= MAX_DVT_MESSAGE_LEN)
+                .filter(|&n| n <= max_len)
                 .ok_or_else(|| {
                     IdeviceError::UnexpectedResponse(format!(
-                        "DVT message size exceeds maximum ({MAX_DVT_MESSAGE_LEN} bytes)"
+                        "DVT message size exceeds maximum ({max_len} bytes)"
                     ))
                 })?;
-            let start = packet_data.len();
-            packet_data.resize(new_total, 0);
-            reader.read_exact(&mut packet_data[start..]).await?;
+            crate::read_exact_growing(reader, frag_len, &mut packet_data).await?;
             debug_assert_eq!(packet_data.len(), new_total);
             if header.fragment_id == header.fragment_count - 1 {
                 break header;
@@ -705,7 +716,18 @@ impl Message {
             let aux_slice = packet_data
                 .get(16..aux_end)
                 .ok_or(IdeviceError::NotEnoughBytes(packet_data.len(), aux_end))?;
-            Some(Aux::from_bytes(aux_slice.to_vec())?)
+            match Aux::from_bytes(aux_slice.to_vec()) {
+                Ok(aux) => Some(aux),
+                Err(e) => {
+                    tracing::debug!(
+                        channel = mheader.channel,
+                        identifier = mheader.identifier,
+                        len = aux_slice.len(),
+                        "DVT aux decode failed; preserving message without aux: {e}"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -733,10 +755,18 @@ impl Message {
         let data = if data_slice.is_empty() {
             None
         } else {
-            Some(
-                ns_keyed_archive::decode::from_bytes(data_slice)
-                    .map_err(super::errors::DvtError::from)?,
-            )
+            match ns_keyed_archive::decode::from_bytes(data_slice) {
+                Ok(val) => Some(val),
+                Err(e) => {
+                    tracing::debug!(
+                        channel = mheader.channel,
+                        identifier = mheader.identifier,
+                        len = data_slice.len(),
+                        "DVT payload NSKeyedArchive decode failed; preserving raw_data: {e}"
+                    );
+                    None
+                }
+            }
         };
 
         Ok(Message {
@@ -943,5 +973,77 @@ mod tests {
         let custom = PayloadHeader::new().with_msg_type(5);
         assert_eq!(custom.msg_type(), 5);
         assert_eq!(custom.serialize()[0], 5);
+    }
+
+    #[tokio::test]
+    async fn dvt_from_reader_preserves_raw_data_when_ns_keyed_archive_decode_fails() {
+        let raw = b"not-a-valid-ns-keyed-archive";
+        let frame = Message::build_raw_reply(0, 42, 0, raw);
+
+        let msg = Message::from_reader(&mut &frame[..]).await.unwrap();
+        assert_eq!(msg.message_header.identifier(), 42);
+        assert_eq!(msg.message_header.conversation_index(), 1);
+        assert!(!msg.message_header.expects_reply());
+        assert_eq!(msg.payload_header.msg_type(), 3);
+        assert!(msg.data.is_none());
+        assert_eq!(msg.raw_data.as_deref(), Some(raw.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn dvt_from_reader_rejects_bad_magic_and_enforces_total_limit_incrementally() {
+        // Bad magic is a framing error.
+        let mut bad_magic = MessageHeader::new(0, 1, 1, 0, 0, false).serialize();
+        bad_magic[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert!(Message::from_reader(&mut &bad_magic[..]).await.is_err());
+
+        // Total limit spans all fragments, not each fragment individually.
+        let make_frag = |id: u16, count: u16, bytes: &[u8]| {
+            let mut h = MessageHeader::new(id, count, 7, 0, 0, false);
+            h.length = bytes.len() as u32;
+            let mut out = h.serialize();
+            out.extend_from_slice(bytes);
+            out
+        };
+        let oversized = [
+            make_frag(0, 3, &[]),
+            make_frag(1, 3, &[0u8; 60]),
+            make_frag(2, 3, &[0u8; 60]),
+        ]
+        .concat();
+        assert!(
+            Message::from_reader_with_limit(&mut &oversized[..], 100)
+                .await
+                .is_err()
+        );
+
+        // Truncated 64 MiB frame returns UnexpectedEof without upfront allocation.
+        let mut truncated = MessageHeader::new(0, 1, 9, 0, 0, false);
+        truncated.length = 64 * 1024 * 1024;
+        let mut wire = truncated.serialize();
+        wire.extend_from_slice(&[0u8; 16]);
+        let err = Message::from_reader(&mut &wire[..]).await.unwrap_err();
+        assert!(
+            matches!(err, IdeviceError::Socket(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dvt_from_reader_survives_unknown_aux_type_on_well_framed_message() {
+        let mut bad_aux = vec![0u8; 16]; // legacy AuxHeader
+        bad_aux.extend_from_slice(&0x7F_u32.to_le_bytes()); // unknown aux type
+        let mut ph = PayloadHeader::method_invocation();
+        ph.aux_length = bad_aux.len() as u32;
+        ph.total_length = bad_aux.len() as u32;
+        let mut mh = MessageHeader::new(0, 1, 11, 0, 0, false);
+        mh.length = (16 + bad_aux.len()) as u32;
+        let mut wire = mh.serialize();
+        wire.extend_from_slice(&ph.serialize());
+        wire.extend_from_slice(&bad_aux);
+
+        let msg = Message::from_reader(&mut &wire[..]).await.unwrap();
+        assert_eq!(msg.message_header.identifier(), 11);
+        assert!(msg.aux.is_none());
+        assert!(msg.data.is_none());
     }
 }

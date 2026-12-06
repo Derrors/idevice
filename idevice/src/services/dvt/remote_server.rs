@@ -1491,3 +1491,54 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reader_survives_undecodable_payload_and_continues_delivering_messages() {
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let mut client = RemoteServerClient::new(client_stream);
+
+        // 1. Well-framed message whose payload is not a valid NSKeyedArchive.
+        let raw = b"opaque-non-archive-payload";
+        let opaque = Message::build_raw_reply(0, 10, 0, raw);
+        server_stream.write_all(&opaque).await.unwrap();
+
+        // 2. Subsequent normal message on the same connection.
+        let valid = Message::new(
+            MessageHeader::new(0, 1, 11, 1, 0, false),
+            PayloadHeader::return_value(),
+            None,
+            Some(plist::Value::String("still-alive".into())),
+        )
+        .serialize();
+        server_stream.write_all(&valid).await.unwrap();
+
+        let first = client.read_message(0).await.unwrap();
+        assert_eq!(first.message_header.identifier(), 10);
+        assert!(first.data.is_none());
+        assert_eq!(first.raw_data.as_deref(), Some(raw.as_slice()));
+
+        let second = client.read_message(0).await.unwrap();
+        assert_eq!(second.message_header.identifier(), 11);
+        assert_eq!(
+            second.data,
+            Some(plist::Value::String("still-alive".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_closes_connection_on_framing_error() {
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let mut client = RemoteServerClient::new(client_stream);
+
+        let mut bad = MessageHeader::new(0, 1, 1, 0, 0, false).serialize();
+        bad[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        server_stream.write_all(&bad).await.unwrap();
+
+        assert!(client.read_message(0).await.is_err());
+        assert!(client.shared.closed.load(Ordering::Relaxed));
+    }
+}
