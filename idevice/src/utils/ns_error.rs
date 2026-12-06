@@ -296,12 +296,6 @@ pub fn format_ns_error(value: &Value) -> Option<String> {
     NsErrorInfo::from_plist(value).and_then(|info| info.format_message())
 }
 
-/// Best-effort human-readable message extracted from raw `NSKeyedArchive`
-/// bytes holding an `NSError` or `userInfo` dictionary.
-pub fn format_ns_error_archive(bytes: &[u8]) -> Option<String> {
-    NsErrorInfo::from_archive_bytes(bytes).and_then(|info| info.format_message())
-}
-
 /// Extracts a non-empty string either directly (`Value::String`) or from a
 /// CoreDevice Swift Codable string wrapper (`{"string": "..."}`).
 fn extract_nonempty_str(value: &Value) -> Option<String> {
