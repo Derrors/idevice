@@ -247,17 +247,19 @@ impl ServerCertVerifier for PairedDeviceVerifier {
 
 /// Bounded per-device cache of `Arc<ClientConfig>`.
 ///
-/// Keyed by `(device_certificate, host_certificate, host_private_key)` rather
-/// than a global singleton: every lockdown connection presents SNI `"Device"`,
-/// so sharing a single `ClientConfig` across different devices would mix their
-/// rustls resumption session caches.
+/// Keyed by `(device_certificate, host_certificate)` rather than including
+/// `host_private_key` or using a global singleton: every lockdown connection
+/// presents SNI `"Device"`, so sharing a single `ClientConfig` across different
+/// devices would mix their rustls resumption session caches, while omitting
+/// `host_private_key` keeps raw private key PEM bytes out of static process
+/// memory completely (each host certificate embeds a unique public key, so
+/// re-pairing rotates certificates and misses the cache naturally).
 const MAX_CACHED_TLS_CONFIGS: usize = 16;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TlsConfigKey {
     device_cert: Vec<u8>,
     host_cert: Vec<u8>,
-    host_key: Vec<u8>,
 }
 
 impl TlsConfigKey {
@@ -265,14 +267,12 @@ impl TlsConfigKey {
         Self {
             device_cert: pairing.device_certificate.as_ref().to_vec(),
             host_cert: pairing.host_certificate.as_ref().to_vec(),
-            host_key: pairing.host_private_key.clone(),
         }
     }
 
     fn matches(&self, pairing: &PairingFile) -> bool {
         self.device_cert.as_slice() == pairing.device_certificate.as_ref()
             && self.host_cert.as_slice() == pairing.host_certificate.as_ref()
-            && self.host_key.as_slice() == pairing.host_private_key.as_slice()
     }
 }
 
@@ -425,6 +425,21 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&cfg_a1, &cfg_b),
             "distinct devices must never share a rustls ClientConfig"
+        );
+
+        // Rotating the host certificate (re-pairing the same device) must miss the cache.
+        let rotated_host =
+            rcgen::generate_simple_self_signed(vec!["host-rotated".to_string()]).unwrap();
+        let dev_a_repaired = PairingFile {
+            host_certificate: rotated_host.cert.der().clone(),
+            host_private_key: rotated_host.signing_key.serialize_pem().into_bytes(),
+            root_certificate: rotated_host.cert.der().clone(),
+            ..dev_a.clone()
+        };
+        let cfg_a_repaired = cached_client_config(&dev_a_repaired).unwrap();
+        assert!(
+            !Arc::ptr_eq(&cfg_a1, &cfg_a_repaired),
+            "re-paired host certificate for the same device must not reuse cached ClientConfig"
         );
     }
 }
