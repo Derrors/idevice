@@ -53,6 +53,18 @@ pub struct Http2Client<R: ReadWrite> {
     /// across reads keeps [`Self::pump`] cancellation-safe: a partially-received
     /// frame survives a dropped read.
     recv_buf: Vec<u8>,
+    /// Outbound HTTP/2 frame bytes queued for `inner` that have not finished
+    /// writing yet. Persisting this across awaits keeps control-frame writes in
+    /// [`Self::pump`] cancellation-safe so dropping a `read` future or hitting a
+    /// pre-send flow-control timeout can never leave a torn frame on the wire.
+    write_buf: Vec<u8>,
+    /// Number of leading bytes in `write_buf` already accepted by `inner`.
+    write_pos: usize,
+    /// Set when an incomplete multi-frame payload send (timeout, cancellation,
+    /// or error) or an unrecoverable transport/protocol error leaves the HTTP/2
+    /// connection or stream framing desynchronized. Once set, subsequent calls
+    /// fail fast rather than corrupting the peer stream.
+    poisoned: bool,
     /// Streams we finished pushing an outbound file transfer on. The device
     /// resets them once it has the payload, so a RST_STREAM for one of these is
     /// normal completion rather than an error.
@@ -76,8 +88,59 @@ impl<R: ReadWrite> Http2Client<R> {
             stream_unacked_recv: HashMap::new(),
             flow_control_timeout: DEFAULT_FLOW_CONTROL_TIMEOUT,
             recv_buf: Vec::new(),
+            write_buf: Vec::new(),
+            write_pos: 0,
+            poisoned: false,
             finished_file_transfer_streams: std::collections::HashSet::new(),
         })
+    }
+
+    fn ensure_healthy(&self) -> Result<(), IdeviceError> {
+        if self.poisoned {
+            return Err(IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "HTTP/2 connection poisoned after incomplete write or fatal error",
+            )));
+        }
+        Ok(())
+    }
+
+    fn queue_frame(&mut self, bytes: &[u8]) {
+        self.write_buf.extend_from_slice(bytes);
+    }
+
+    /// Drains all queued outbound frame bytes and flushes `inner`.
+    ///
+    /// Cancel-safe: each `inner.write` advances `self.write_pos` by the exact
+    /// byte count written, so dropping this future on `Pending` leaves the
+    /// unsent frame suffix intact for the next call. Transport errors poison
+    /// the connection so no subsequent call can write after a failed stream.
+    async fn drain_write_buf(&mut self) -> Result<(), IdeviceError> {
+        while self.write_pos < self.write_buf.len() {
+            match self.inner.write(&self.write_buf[self.write_pos..]).await {
+                Ok(0) => {
+                    self.poisoned = true;
+                    return Err(IdeviceError::Socket(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "HTTP/2 transport wrote 0 bytes",
+                    )));
+                }
+                Ok(n) => self.write_pos += n,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e.into());
+                }
+            }
+        }
+        if !self.write_buf.is_empty() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+        }
+        if let Err(e) = self.inner.flush().await {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Override how long outbound sends wait for the peer to replenish a closed
@@ -104,13 +167,27 @@ impl<R: ReadWrite> Http2Client<R> {
     /// buffered persist in `self` for the next call.
     async fn next_frame(&mut self) -> Result<frame::Frame, IdeviceError> {
         loop {
-            if let Some((frame, consumed)) = frame::Frame::parse(&self.recv_buf)? {
-                self.recv_buf.drain(..consumed);
-                return Ok(frame);
+            match frame::Frame::parse(&self.recv_buf) {
+                Ok(Some((frame, consumed))) => {
+                    self.recv_buf.drain(..consumed);
+                    return Ok(frame);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
             }
             let mut tmp = [0u8; 16384];
-            let n = self.inner.read(&mut tmp).await?;
+            let n = match self.inner.read(&mut tmp).await {
+                Ok(n) => n,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e.into());
+                }
+            };
             if n == 0 {
+                self.poisoned = true;
                 return Err(IdeviceError::UnexpectedResponse(
                     "HTTP/2 connection closed by peer".into(),
                 ));
@@ -124,6 +201,7 @@ impl<R: ReadWrite> Http2Client<R> {
         settings: Vec<frame::Setting>,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
+        self.ensure_healthy()?;
         for setting in &settings {
             if let frame::Setting::InitialWindowSize(size) = setting {
                 self.local_initial_window = *size;
@@ -135,9 +213,8 @@ impl<R: ReadWrite> Http2Client<R> {
             flags: 0,
         }
         .serialize();
-        self.inner.write_all(&frame).await?;
-        self.inner.flush().await?;
-        Ok(())
+        self.queue_frame(&frame);
+        self.drain_write_buf().await
     }
 
     pub async fn window_update(
@@ -145,29 +222,29 @@ impl<R: ReadWrite> Http2Client<R> {
         increment_size: u32,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
+        self.ensure_healthy()?;
         let frame = frame::WindowUpdateFrame {
             increment_size,
             stream_id,
         }
         .to_bytes();
-        self.inner.write_all(&frame).await?;
+        self.queue_frame(&frame);
         if stream_id == 0 {
             self.local_conn_window = self
                 .local_conn_window
                 .saturating_add(increment_size)
                 .min(0x7FFF_FFFF);
         }
-        self.inner.flush().await?;
-        Ok(())
+        self.drain_write_buf().await
     }
 
     pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
+        self.ensure_healthy()?;
         // Sometimes Apple is silly and sends data to a stream that isn't open
         self.cache.entry(stream_id).or_default();
         let frame = frame::HeadersFrame { stream_id }.serialize();
-        self.inner.write_all(&frame).await?;
-        self.inner.flush().await?;
-        Ok(())
+        self.queue_frame(&frame);
+        self.drain_write_buf().await
     }
 
     pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
@@ -184,7 +261,6 @@ impl<R: ReadWrite> Http2Client<R> {
         payload: Vec<u8>,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
-        self.finished_file_transfer_streams.insert(stream_id);
         self.send_inner(payload, stream_id, true).await
     }
 
@@ -195,6 +271,11 @@ impl<R: ReadWrite> Http2Client<R> {
         end_stream: bool,
     ) -> Result<(), IdeviceError> {
         const MAX_FRAME_SIZE: usize = 16384;
+        self.ensure_healthy()?;
+        if !self.write_buf.is_empty() {
+            self.drain_write_buf().await?;
+        }
+
         // Always send at least one frame, even for an empty payload. An empty
         // DATA frame costs no flow-control window, so send it directly.
         if payload.is_empty() {
@@ -205,9 +286,11 @@ impl<R: ReadWrite> Http2Client<R> {
                 end_stream,
             }
             .serialize();
-            self.inner.write_all(&frame).await?;
-            self.inner.flush().await?;
-            return Ok(());
+            if end_stream {
+                self.finished_file_transfer_streams.insert(stream_id);
+            }
+            self.queue_frame(&frame);
+            return self.drain_write_buf().await;
         }
 
         let mut offset = 0usize;
@@ -220,7 +303,9 @@ impl<R: ReadWrite> Http2Client<R> {
                 // Flush anything already written in this send loop before waiting
                 // on the peer, otherwise a buffered transport would hide those
                 // frames from the peer and deadlock WINDOW_UPDATE.
-                self.inner.flush().await?;
+                if !self.write_buf.is_empty() {
+                    self.drain_write_buf().await?;
+                }
                 let timeout = self.flow_control_timeout;
                 crate::time::timeout(timeout, async {
                     while self.available_send_window(stream_id) <= 0 {
@@ -242,6 +327,13 @@ impl<R: ReadWrite> Http2Client<R> {
                 .min(MAX_FRAME_SIZE as i64) as usize;
             let take = (payload.len() - offset).min(avail);
             let is_last = offset + take == payload.len();
+            // Once a multi-frame payload starts queuing chunks, any timeout,
+            // error, or dropped future before the final chunk finishes leaves
+            // a truncated higher-level message on `stream_id`. Mark poisoned
+            // until the complete payload is queued and flushed.
+            if offset == 0 && !is_last {
+                self.poisoned = true;
+            }
             let frame = frame::DataFrame {
                 stream_id,
                 payload: payload[offset..offset + take].to_vec(),
@@ -250,7 +342,10 @@ impl<R: ReadWrite> Http2Client<R> {
                 end_stream: end_stream && is_last,
             }
             .serialize();
-            self.inner.write_all(&frame).await?;
+            if end_stream && is_last {
+                self.finished_file_transfer_streams.insert(stream_id);
+            }
+            self.queue_frame(&frame);
             self.conn_send_window -= take as i64;
             *self
                 .stream_send_windows
@@ -258,7 +353,8 @@ impl<R: ReadWrite> Http2Client<R> {
                 .expect("seeded by available_send_window above") -= take as i64;
             offset += take;
         }
-        self.inner.flush().await?;
+        self.drain_write_buf().await?;
+        self.poisoned = false;
         Ok(())
     }
 
@@ -281,6 +377,7 @@ impl<R: ReadWrite> Http2Client<R> {
     /// Reads the next buffered payload from whichever of `stream_ids` produces
     /// one first, returning it with the stream it came from.
     pub async fn read_any(&mut self, stream_ids: &[u32]) -> Result<(u32, Vec<u8>), IdeviceError> {
+        self.ensure_healthy()?;
         for id in stream_ids {
             self.cache.entry(*id).or_default();
         }
@@ -295,6 +392,7 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     pub async fn read(&mut self, stream_id: u32) -> Result<Vec<u8>, IdeviceError> {
+        self.ensure_healthy()?;
         self.cache.entry(stream_id).or_default();
         loop {
             // Return any frame already buffered for this stream.
@@ -311,6 +409,9 @@ impl<R: ReadWrite> Http2Client<R> {
     /// and buffer that DATA by stream. GOAWAY / unexpected RST_STREAM surface
     /// as errors.
     async fn pump(&mut self) -> Result<(), IdeviceError> {
+        if !self.write_buf.is_empty() {
+            self.drain_write_buf().await?;
+        }
         let frame = self.next_frame().await?;
         match frame {
             frame::Frame::Settings(settings_frame) if settings_frame.flags & 0x01 == 0 => {
@@ -319,6 +420,7 @@ impl<R: ReadWrite> Http2Client<R> {
                 for setting in &settings_frame.settings {
                     if let frame::Setting::InitialWindowSize(new) = setting {
                         if (*new as i64) > MAX_WINDOW_SIZE {
+                            self.poisoned = true;
                             return Err(IdeviceError::UnexpectedResponse(
                                 "HTTP/2 SETTINGS InitialWindowSize exceeds 2^31-1".into(),
                             ));
@@ -328,6 +430,7 @@ impl<R: ReadWrite> Http2Client<R> {
                         for w in self.stream_send_windows.values_mut() {
                             let updated = w.saturating_add(delta);
                             if updated > MAX_WINDOW_SIZE {
+                                self.poisoned = true;
                                 return Err(IdeviceError::UnexpectedResponse(
                                     "HTTP/2 stream send window overflow after SETTINGS".into(),
                                 ));
@@ -342,8 +445,8 @@ impl<R: ReadWrite> Http2Client<R> {
                     flags: 1,
                 }
                 .serialize();
-                self.inner.write_all(&ack).await?;
-                self.inner.flush().await?;
+                self.queue_frame(&ack);
+                self.drain_write_buf().await?;
             }
             frame::Frame::Ping(ping) if !ping.ack => {
                 let ack = frame::PingFrame {
@@ -351,8 +454,8 @@ impl<R: ReadWrite> Http2Client<R> {
                     ack: true,
                 }
                 .serialize();
-                self.inner.write_all(&ack).await?;
-                self.inner.flush().await?;
+                self.queue_frame(&ack);
+                self.drain_write_buf().await?;
             }
             frame::Frame::WindowUpdate(w) => {
                 if w.increment_size > 0 {
@@ -361,6 +464,7 @@ impl<R: ReadWrite> Http2Client<R> {
                             .conn_send_window
                             .saturating_add(w.increment_size as i64);
                         if updated > MAX_WINDOW_SIZE {
+                            self.poisoned = true;
                             return Err(IdeviceError::UnexpectedResponse(
                                 "HTTP/2 connection flow-control window overflow".into(),
                             ));
@@ -374,6 +478,7 @@ impl<R: ReadWrite> Http2Client<R> {
                             .or_insert(initial);
                         let updated = entry.saturating_add(w.increment_size as i64);
                         if updated > MAX_WINDOW_SIZE {
+                            self.poisoned = true;
                             return Err(IdeviceError::UnexpectedResponse(
                                 "HTTP/2 stream flow-control window overflow".into(),
                             ));
@@ -440,8 +545,8 @@ impl<R: ReadWrite> Http2Client<R> {
 
                 if self.conn_unacked_recv >= conn_threshold || stream_pending >= stream_threshold {
                     // Coalesce conn + stream WINDOW_UPDATE into a single
-                    // contiguous write + flush, and only deduct the counters
-                    // once `write_all` has queued the bytes.
+                    // contiguous buffer, deduct counters as soon as the frames
+                    // are committed to `write_buf`, then drain cancel-safely.
                     let conn_inc = self.conn_unacked_recv.min(0x7FFF_FFFF);
                     let stream_inc = stream_pending.min(0x7FFF_FFFF);
                     let mut buf = [0u8; 26];
@@ -465,7 +570,7 @@ impl<R: ReadWrite> Http2Client<R> {
                         used += 13;
                     }
                     if used > 0 {
-                        self.inner.write_all(&buf[..used]).await?;
+                        self.queue_frame(&buf[..used]);
                         self.conn_unacked_recv = self.conn_unacked_recv.saturating_sub(conn_inc);
                         if stream_inc > 0
                             && let Some(rem) = self.stream_unacked_recv.get_mut(&stream_id)
@@ -475,7 +580,7 @@ impl<R: ReadWrite> Http2Client<R> {
                                 self.stream_unacked_recv.remove(&stream_id);
                             }
                         }
-                        self.inner.flush().await?;
+                        self.drain_write_buf().await?;
                     }
                 }
             }
@@ -820,5 +925,242 @@ mod tests {
             client.read(1).await,
             Err(IdeviceError::UnexpectedResponse(_))
         ));
+        // Fatal protocol error poisons the connection for subsequent calls.
+        assert!(matches!(
+            client.read(1).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_send_timeout_poisons_connection_against_subsequent_calls() {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+        client.set_flow_control_timeout(Duration::from_millis(40));
+
+        // 70_000 > default 65_535 window: 65_535 bytes are written on stream 1,
+        // then waiting for WINDOW_UPDATE times out leaving a truncated message.
+        let err = client.send(vec![0xaa; 70_000], 1).await.unwrap_err();
+        assert!(matches!(
+            err,
+            IdeviceError::Socket(io) if io.kind() == std::io::ErrorKind::TimedOut
+        ));
+
+        // Every subsequent operation on the poisoned client must fail fast with BrokenPipe
+        // instead of appending a new message onto the truncated stream or blocking.
+        assert!(matches!(
+            client.send(b"after".to_vec(), 1).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert!(matches!(
+            client.read(1).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert!(matches!(
+            client.read_any(&[1, 3]).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        assert!(matches!(
+            client.open_stream(5).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[tokio::test]
+    async fn zero_byte_send_timeout_keeps_connection_usable_after_window_recovers() {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+        client.set_flow_control_timeout(Duration::from_millis(40));
+
+        // Exhaust the default 65_535-byte window cleanly with a complete message.
+        let fill = vec![0x11u8; 65_535];
+        let send_fill = tokio::spawn(async move {
+            client.send(fill, 1).await.unwrap();
+            client
+        });
+        let mut drained = 0usize;
+        while drained < 65_535 {
+            match read_peer_frame(&mut peer_io).await {
+                Frame::Data(d) => drained += d.payload.len(),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let mut client = send_fill.await.unwrap();
+
+        // Next send starts with window == 0 -> times out before sending any bytes of "hello".
+        let err = client.send(b"hello".to_vec(), 1).await.unwrap_err();
+        assert!(matches!(
+            err,
+            IdeviceError::Socket(io) if io.kind() == std::io::ErrorKind::TimedOut
+        ));
+
+        // Replenish conn + stream 1 window; because zero bytes of "hello" were transmitted,
+        // the connection remains unpoisoned and the retried send succeeds cleanly.
+        for stream_id in [0u32, 1u32] {
+            let wu = WindowUpdateFrame {
+                increment_size: 4096,
+                stream_id,
+            }
+            .to_bytes();
+            peer_io.write_all(&wu).await.unwrap();
+        }
+        client.send(b"hello".to_vec(), 1).await.unwrap();
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, 1);
+                assert_eq!(d.payload, b"hello");
+            }
+            other => panic!("expected Data(\"hello\"), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_multi_frame_send_poisons_connection() {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+        // Flow-control timeout is long, so the outer tokio::time::timeout drops `send`
+        // while it is mid-payload awaiting WINDOW_UPDATE.
+        client.set_flow_control_timeout(Duration::from_secs(30));
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(30),
+            client.send(vec![0x22; 70_000], 1),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "outer timeout must cancel send mid-payload"
+        );
+
+        assert!(matches!(
+            client.send(b"after".to_vec(), 1).await,
+            Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_pump_write_preserves_partial_frame_without_tearing() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Debug)]
+        struct GatedWrite {
+            inner: tokio::io::DuplexStream,
+            /// Allow up to `limit` bytes to pass through, then stall writes until `released` is true.
+            limit: Arc<AtomicUsize>,
+            written: usize,
+            released: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for GatedWrite {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for GatedWrite {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if !self.released.load(Ordering::Acquire) {
+                    let cap = self.limit.load(Ordering::Acquire);
+                    if self.written >= cap {
+                        // Wake periodically? No, the test cancels this future then releases the gate.
+                        return Poll::Pending;
+                    }
+                    let take = (cap - self.written).min(buf.len());
+                    match Pin::new(&mut self.inner).poll_write(cx, &buf[..take]) {
+                        Poll::Ready(Ok(n)) => {
+                            self.written += n;
+                            return Poll::Ready(Ok(n));
+                        }
+                        other => return other,
+                    }
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if !self.released.load(Ordering::Acquire)
+                    && self.written >= self.limit.load(Ordering::Acquire)
+                {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (raw_client, mut peer_io) = tokio::io::duplex(64 * 1024);
+        // Allow the 24-byte HTTP/2 magic + only the first 5 bytes of the 17-byte PING ACK.
+        let limit = Arc::new(AtomicUsize::new(HTTP2_MAGIC.len() + 5));
+        let released = Arc::new(AtomicBool::new(false));
+        let gated = GatedWrite {
+            inner: raw_client,
+            limit: limit.clone(),
+            written: 0,
+            released: released.clone(),
+        };
+
+        let mut client = Http2Client::new(gated).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        // Peer sends PING + DATA("ok") on stream 1.
+        let ping = PingFrame {
+            data: *b"ABCDEFGH",
+            ack: false,
+        }
+        .serialize();
+        let data = DataFrame {
+            stream_id: 1,
+            payload: b"ok".to_vec(),
+            wire_len: 2,
+            end_stream: false,
+        }
+        .serialize();
+        peer_io.write_all(&ping).await.unwrap();
+        peer_io.write_all(&data).await.unwrap();
+
+        // First `read` starts writing the 17-byte PING ACK, writes 5 bytes, stalls on byte 6, and is cancelled.
+        let cancelled = tokio::time::timeout(Duration::from_millis(30), client.read(1)).await;
+        assert!(
+            cancelled.is_err(),
+            "read must stall mid-PING-ACK and be cancelled"
+        );
+
+        // Unblock writes and call `read(1)` again: must finish the exact remaining 12 bytes of PING ACK
+        // without tearing or duplicating the frame, then return DATA("ok").
+        released.store(true, Ordering::Release);
+        let got = client.read(1).await.unwrap();
+        assert_eq!(got, b"ok");
+
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Ping(p) => {
+                assert!(p.ack);
+                assert_eq!(&p.data, b"ABCDEFGH");
+            }
+            other => panic!("expected intact PING ACK after cancelled write, got {other:?}"),
+        }
     }
 }
