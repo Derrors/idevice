@@ -286,11 +286,12 @@ impl<R: ReadWrite> Http2Client<R> {
                 end_stream,
             }
             .serialize();
+            self.queue_frame(&frame);
+            self.drain_write_buf().await?;
             if end_stream {
                 self.finished_file_transfer_streams.insert(stream_id);
             }
-            self.queue_frame(&frame);
-            return self.drain_write_buf().await;
+            return Ok(());
         }
 
         let mut offset = 0usize;
@@ -342,9 +343,6 @@ impl<R: ReadWrite> Http2Client<R> {
                 end_stream: end_stream && is_last,
             }
             .serialize();
-            if end_stream && is_last {
-                self.finished_file_transfer_streams.insert(stream_id);
-            }
             self.queue_frame(&frame);
             self.conn_send_window -= take as i64;
             *self
@@ -354,6 +352,9 @@ impl<R: ReadWrite> Http2Client<R> {
             offset += take;
         }
         self.drain_write_buf().await?;
+        if end_stream {
+            self.finished_file_transfer_streams.insert(stream_id);
+        }
         self.poisoned = false;
         Ok(())
     }
@@ -1161,6 +1162,161 @@ mod tests {
                 assert_eq!(&p.data, b"ABCDEFGH");
             }
             other => panic!("expected intact PING ACK after cancelled write, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_end_stream_does_not_mask_subsequent_rst_stream() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        // Case 1: send_end_stream times out before transmitting (offset == 0, connection stays usable).
+        // A peer RST_STREAM on that stream must surface as HttpStreamReset, not be swallowed as normal finish.
+        {
+            let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+            let mut client = Http2Client::new(client_io).await.unwrap();
+            read_magic(&mut peer_io).await;
+            client.set_flow_control_timeout(Duration::from_millis(30));
+
+            let fill = vec![0x33u8; 65_535];
+            let send_fill = tokio::spawn(async move {
+                client.send(fill, 1).await.unwrap();
+                client
+            });
+            let mut drained = 0usize;
+            while drained < 65_535 {
+                match read_peer_frame(&mut peer_io).await {
+                    Frame::Data(d) => drained += d.payload.len(),
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            let mut client = send_fill.await.unwrap();
+
+            let err = client
+                .send_end_stream(b"tail".to_vec(), 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                IdeviceError::Socket(io) if io.kind() == std::io::ErrorKind::TimedOut
+            ));
+            assert!(
+                !client.finished_file_transfer_streams.contains(&1),
+                "failed send_end_stream must not mark stream as finished"
+            );
+
+            // Peer sends RST_STREAM (type 0x03) on stream 1.
+            let rst = [0x00, 0x00, 0x04, 0x03, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+            peer_io.write_all(&rst).await.unwrap();
+            let rst_err = client.read(1).await.unwrap_err();
+            assert!(
+                matches!(
+                    rst_err,
+                    IdeviceError::Xpc(crate::xpc::errors::XpcError::HttpStreamReset)
+                ),
+                "RST_STREAM after failed send_end_stream must return HttpStreamReset, got {rst_err:?}"
+            );
+        }
+
+        // Case 2: transport write fails during drain_write_buf on send_end_stream (both empty & non-empty).
+        // The stream must not be inserted into finished_file_transfer_streams before drain succeeds.
+        #[derive(Debug)]
+        struct FailAfterMagic {
+            inner: tokio::io::DuplexStream,
+            written: usize,
+        }
+        impl AsyncRead for FailAfterMagic {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for FailAfterMagic {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.written >= HTTP2_MAGIC.len() {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated write error during END_STREAM",
+                    )));
+                }
+                let allow = (HTTP2_MAGIC.len() - self.written).min(buf.len());
+                match Pin::new(&mut self.inner).poll_write(cx, &buf[..allow]) {
+                    Poll::Ready(Ok(n)) => {
+                        self.written += n;
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        for payload in [Vec::new(), b"final".to_vec()] {
+            let (raw_client, mut peer_io) = tokio::io::duplex(64 * 1024);
+            let mut client = Http2Client::new(FailAfterMagic {
+                inner: raw_client,
+                written: 0,
+            })
+            .await
+            .unwrap();
+            read_magic(&mut peer_io).await;
+
+            assert!(matches!(
+                client.send_end_stream(payload, 3).await,
+                Err(IdeviceError::Socket(io)) if io.kind() == std::io::ErrorKind::BrokenPipe
+            ));
+            assert!(
+                !client.finished_file_transfer_streams.contains(&3),
+                "stream must not be marked finished when drain_write_buf fails"
+            );
+        }
+
+        // Case 3: successful send_end_stream DOES accept the peer's subsequent RST_STREAM as normal completion.
+        {
+            let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+            let mut client = Http2Client::new(client_io).await.unwrap();
+            read_magic(&mut peer_io).await;
+
+            client.send_end_stream(b"done".to_vec(), 1).await.unwrap();
+            match read_peer_frame(&mut peer_io).await {
+                Frame::Data(d) => {
+                    assert_eq!(d.stream_id, 1);
+                    assert_eq!(d.payload, b"done");
+                    assert!(d.end_stream);
+                }
+                other => panic!("expected DATA+END_STREAM, got {other:?}"),
+            }
+
+            let rst = [0x00, 0x00, 0x04, 0x03, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+            let next = DataFrame {
+                stream_id: 3,
+                payload: b"ok".to_vec(),
+                wire_len: 2,
+                end_stream: false,
+            }
+            .serialize();
+            peer_io.write_all(&rst).await.unwrap();
+            peer_io.write_all(&next).await.unwrap();
+            assert_eq!(client.read(3).await.unwrap(), b"ok");
         }
     }
 }
