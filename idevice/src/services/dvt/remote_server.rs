@@ -103,6 +103,14 @@ use crate::{
 /// Message type identifier for instruments protocol
 pub const INSTRUMENTS_MESSAGE_TYPE: u32 = 2;
 
+/// Maximum unread unsolicited push messages (`conversation_index == 0`) buffered
+/// per channel before the oldest unsolicited push is evicted.
+///
+/// Replies (`conversation_index != 0`) are never bounded or evicted by this cap,
+/// and the reader task never applies backpressure so correlated reply waiters
+/// cannot deadlock when a caller stops draining unsolicited pushes.
+const MAX_UNSOLICITED_QUEUE: usize = 256;
+
 /// Client for communicating with iOS remote server protocol
 ///
 /// Manages multiple communication channels and handles message serialization/deserialization.
@@ -148,14 +156,11 @@ impl<R: ReadWrite> Clone for OwnedChannel<R> {
     }
 }
 
-type IncomingMessageHandler = Arc<
-    dyn Fn(
-            Message,
-        )
-            -> Pin<Box<dyn Future<Output = Result<IncomingHandlerOutcome, IdeviceError>> + Send>>
-        + Send
-        + Sync,
->;
+pub(crate) type IncomingHandlerFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<IncomingHandlerOutcome, IdeviceError>> + Send + 'a>>;
+
+type IncomingMessageHandler =
+    Arc<dyn for<'a> Fn(&'a Message) -> IncomingHandlerFuture<'a> + Send + Sync>;
 
 type IncomingChannelInitializer<W> = Arc<
     dyn Fn(
@@ -175,9 +180,66 @@ pub(crate) enum IncomingHandlerOutcome {
 }
 
 #[derive(Debug, Default)]
+struct ChannelQueueState {
+    messages: VecDeque<Message>,
+    unsolicited_len: usize,
+    dropped_unsolicited: u64,
+}
+
+#[derive(Debug, Default)]
 struct ChannelQueue {
-    messages: Mutex<VecDeque<Message>>,
+    state: Mutex<ChannelQueueState>,
     notify: Notify,
+}
+
+impl ChannelQueue {
+    /// Pushes `msg` into this channel's queue without ever blocking the reader.
+    ///
+    /// Only unsolicited pushes (`conversation_index == 0`) are bounded by
+    /// [`MAX_UNSOLICITED_QUEUE`]; when full, the oldest unsolicited push is
+    /// evicted while any queued replies (`conversation_index != 0`) stay intact.
+    /// Returns `Some(total_dropped)` when an unsolicited push was evicted.
+    async fn push(&self, msg: Message) -> Option<u64> {
+        let dropped = {
+            let mut state = self.state.lock().await;
+            let is_unsolicited = msg.message_header.conversation_index() == 0;
+            let dropped = if is_unsolicited && state.unsolicited_len >= MAX_UNSOLICITED_QUEUE {
+                if let Some(idx) = state
+                    .messages
+                    .iter()
+                    .position(|m| m.message_header.conversation_index() == 0)
+                {
+                    state.messages.remove(idx);
+                    state.unsolicited_len -= 1;
+                }
+                state.dropped_unsolicited += 1;
+                Some(state.dropped_unsolicited)
+            } else {
+                None
+            };
+            state.messages.push_back(msg);
+            if is_unsolicited {
+                state.unsolicited_len += 1;
+            }
+            dropped
+        };
+        self.notify.notify_waiters();
+        dropped
+    }
+
+    async fn pop_front(&self) -> Option<Message> {
+        let mut state = self.state.lock().await;
+        let msg = state.messages.pop_front()?;
+        if msg.message_header.conversation_index() == 0 {
+            state.unsolicited_len = state.unsolicited_len.saturating_sub(1);
+        }
+        Some(msg)
+    }
+
+    #[cfg(test)]
+    async fn dropped_unsolicited(&self) -> u64 {
+        self.state.lock().await.dropped_unsolicited
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -831,11 +893,8 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                 .await
                 .ok_or_else(|| DvtError::UnknownChannel(channel.unsigned_abs()))?;
 
-            {
-                let mut messages = queue.messages.lock().await;
-                if let Some(msg) = messages.pop_front() {
-                    return Ok(msg);
-                }
+            if let Some(msg) = queue.pop_front().await {
+                return Ok(msg);
             }
 
             if self.shared.closed.load(Ordering::Relaxed) {
@@ -862,15 +921,15 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                 match Message::from_reader(&mut reader).await {
                     Ok(msg) => {
                         debug!("[{}] Read message: {msg:#?}", label);
-                        if Self::dispatch_pending_reply(&shared, msg.clone()).await {
+                        let Some(msg) = Self::dispatch_pending_reply(&shared, msg).await else {
                             continue;
-                        }
-                        if Self::handle_control_message(&shared, &msg).await {
+                        };
+                        let Some(msg) = Self::handle_control_message(&shared, msg).await else {
                             continue;
-                        }
-                        if Self::dispatch_to_handler(&shared, msg.clone()).await {
+                        };
+                        let Some(msg) = Self::dispatch_to_handler(&shared, msg).await else {
                             continue;
-                        }
+                        };
                         Self::enqueue_message(&shared, msg).await;
                     }
                     Err(e) => {
@@ -896,10 +955,10 @@ impl<R: ReadWrite> RemoteServerClient<R> {
 
     async fn handle_control_message(
         shared: &Arc<RemoteServerShared<WriteHalf<R>>>,
-        msg: &Message,
-    ) -> bool {
+        msg: Message,
+    ) -> Option<Message> {
         if msg.message_header.channel != 0 {
-            return false;
+            return Some(msg);
         }
 
         match msg.data.as_ref() {
@@ -910,13 +969,13 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                     Some(aux) => aux.values.as_slice(),
                     None => {
                         warn!("Capabilities notification without aux payload");
-                        return true;
+                        return None;
                     }
                 };
 
                 let Some(first) = aux.first() else {
                     warn!("Capabilities notification missing payload");
-                    return true;
+                    return None;
                 };
 
                 match Self::decode_capabilities(first) {
@@ -928,24 +987,24 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                         // Preserve pre-XCTest behavior: older DVT callers expect the
                         // initial capabilities hello to remain observable via
                         // `read_message(0)` on the root channel.
-                        Self::enqueue_message(shared, msg.clone()).await;
+                        Self::enqueue_message(shared, msg).await;
                     }
                     Err(e) => warn!("Failed to decode remote capabilities: {}", e),
                 }
-                return true;
+                return None;
             }
             Some(plist::Value::String(selector)) if selector == "_channelCanceled:" => {
                 let aux = match msg.aux.as_ref() {
                     Some(aux) => aux.values.as_slice(),
                     None => {
                         warn!("Incoming channel cancellation without aux payload");
-                        return true;
+                        return None;
                     }
                 };
 
                 let Some(first) = aux.first() else {
                     warn!("Incoming channel cancellation missing channel code");
-                    return true;
+                    return None;
                 };
 
                 match Self::decode_channel_code(first) {
@@ -955,31 +1014,31 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                     }
                     Err(e) => warn!("Failed to decode incoming channel cancellation: {}", e),
                 }
-                return true;
+                return None;
             }
             Some(plist::Value::String(selector))
                 if selector == "_requestChannelWithCode:identifier:" => {}
-            _ => return false,
+            _ => return Some(msg),
         }
 
         let aux = match msg.aux.as_ref() {
             Some(aux) => aux.values.as_slice(),
             None => {
                 warn!("Incoming channel request without aux payload");
-                return false;
+                return Some(msg);
             }
         };
 
         if aux.len() < 2 {
             warn!("Incoming channel request missing aux values");
-            return false;
+            return Some(msg);
         }
 
         let code = match aux[0] {
             AuxValue::U32(code) => -(code as i32),
             _ => {
                 warn!("Incoming channel request aux[0] is not U32");
-                return false;
+                return Some(msg);
             }
         };
 
@@ -987,7 +1046,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
             Ok(identifier) => identifier,
             Err(e) => {
                 warn!("Failed to decode incoming channel identifier: {}", e);
-                return false;
+                return Some(msg);
             }
         };
 
@@ -1030,7 +1089,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
             shared.closed_notify.notify_waiters();
         }
 
-        true
+        None
     }
 
     async fn run_incoming_channel_initializers(
@@ -1059,37 +1118,35 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     }
 
     async fn enqueue_message(shared: &Arc<RemoteServerShared<WriteHalf<R>>>, msg: Message) {
+        let channel = msg.message_header.channel;
         if msg.message_header.conversation_index() == 0 {
             debug!(
                 "Queueing unhandled incoming message on channel {} expects_reply={} data={:?}",
-                msg.message_header.channel,
+                channel,
                 msg.message_header.expects_reply(),
                 msg.data
             );
         }
-        if let Some(queue) =
-            Self::get_channel_queue_shared(shared, msg.message_header.channel).await
-        {
-            let notify = &queue.notify;
+        if let Some(queue) = Self::get_channel_queue_shared(shared, channel).await {
+            if let Some(dropped) = queue.push(msg).await
+                && (dropped == 1 || dropped.is_power_of_two())
             {
-                let mut messages = queue.messages.lock().await;
-                messages.push_back(msg);
+                warn!(
+                    "[{}] Unsolicited queue full on channel {} (cap={}); dropped oldest unsolicited message (total dropped={})",
+                    shared.label, channel, MAX_UNSOLICITED_QUEUE, dropped
+                );
             }
-            notify.notify_waiters();
         } else {
-            warn!(
-                "Received message for unknown channel: {}",
-                msg.message_header.channel
-            );
+            warn!("Received message for unknown channel: {}", channel);
         }
     }
 
     async fn dispatch_to_handler(
         shared: &Arc<RemoteServerShared<WriteHalf<R>>>,
         msg: Message,
-    ) -> bool {
+    ) -> Option<Message> {
         if msg.message_header.conversation_index() != 0 {
-            return false;
+            return Some(msg);
         }
 
         let handler = {
@@ -1098,7 +1155,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
         };
 
         let Some(handler) = handler else {
-            return false;
+            return Some(msg);
         };
 
         let expects_reply = msg.message_header.expects_reply();
@@ -1106,8 +1163,8 @@ impl<R: ReadWrite> RemoteServerClient<R> {
         let conversation_index = msg.message_header.conversation_index();
         let channel = msg.message_header.channel;
 
-        match handler(msg).await {
-            Ok(IncomingHandlerOutcome::Unhandled) => false,
+        match handler(&msg).await {
+            Ok(IncomingHandlerOutcome::Unhandled) => Some(msg),
             Ok(IncomingHandlerOutcome::HandledNoReply) => {
                 if expects_reply
                     && let Err(e) = shared
@@ -1116,7 +1173,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                 {
                     warn!("Failed to auto-ack handled incoming message: {}", e);
                 }
-                true
+                None
             }
             Ok(IncomingHandlerOutcome::Reply(reply_bytes)) => {
                 if let Err(e) = shared
@@ -1125,11 +1182,11 @@ impl<R: ReadWrite> RemoteServerClient<R> {
                 {
                     warn!("Failed to reply from incoming handler: {}", e);
                 }
-                true
+                None
             }
             Err(e) => {
                 warn!("Incoming message handler failed: {}", e);
-                false
+                Some(msg)
             }
         }
     }
@@ -1137,9 +1194,9 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     async fn dispatch_pending_reply(
         shared: &Arc<RemoteServerShared<WriteHalf<R>>>,
         msg: Message,
-    ) -> bool {
+    ) -> Option<Message> {
         if msg.message_header.conversation_index() == 0 {
-            return false;
+            return Some(msg);
         }
 
         let pending = shared
@@ -1149,14 +1206,14 @@ impl<R: ReadWrite> RemoteServerClient<R> {
             .remove(&msg.message_header.identifier());
 
         let Some(sender) = pending else {
-            return false;
+            return Some(msg);
         };
 
         if sender.send(msg).is_err() {
             warn!("Reply waiter dropped before correlated reply was delivered");
         }
 
-        true
+        None
     }
 
     async fn ensure_channel_registered(&self, code: i32) {
@@ -1362,11 +1419,8 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
                     .await
                     .ok_or_else(|| DvtError::UnknownChannel(self.channel.unsigned_abs()))?;
 
-            {
-                let mut messages = queue.messages.lock().await;
-                if let Some(msg) = messages.pop_front() {
-                    return Ok(msg);
-                }
+            if let Some(msg) = queue.pop_front().await {
+                return Ok(msg);
             }
 
             if self.shared.closed.load(Ordering::Relaxed) {
@@ -1455,12 +1509,11 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
     }
 
     /// Registers an incoming handler for this channel.
-    pub(crate) async fn set_incoming_handler<F, Fut>(&mut self, handler: F)
+    pub(crate) async fn set_incoming_handler<F>(&mut self, handler: F)
     where
-        F: Fn(Message) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<IncomingHandlerOutcome, IdeviceError>> + Send + 'static,
+        F: for<'a> Fn(&'a Message) -> IncomingHandlerFuture<'a> + Send + Sync + 'static,
     {
-        let handler: IncomingMessageHandler = Arc::new(move |msg| Box::pin(handler(msg)));
+        let handler: IncomingMessageHandler = Arc::new(handler);
         self.shared
             .handlers
             .lock()
@@ -1539,5 +1592,255 @@ mod tests {
 
         assert!(client.read_message(0).await.is_err());
         assert!(client.shared.closed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_queue_caps_and_evicts_oldest_without_blocking_replies() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server_stream);
+        let mut client = RemoteServerClient::new(client_stream);
+
+        let overflow = 17usize;
+        let total_pushes = MAX_UNSOLICITED_QUEUE + overflow;
+        let (send_post_drain_tx, send_post_drain_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1) An uncorrelated reply (conversation_index = 1) queued before the flood.
+            let uncorrelated_reply = Message::new(
+                MessageHeader::new(0, 1, 500, 1, 0, false),
+                PayloadHeader::return_value(),
+                None,
+                Some(plist::Value::String("uncorrelated-reply".into())),
+            )
+            .serialize();
+            server_writer.write_all(&uncorrelated_reply).await.unwrap();
+
+            // 2) Flood the channel with more unsolicited pushes than MAX_UNSOLICITED_QUEUE.
+            for i in 0..total_pushes {
+                let push = Message::new(
+                    MessageHeader::new(0, 1, 1000 + i as u32, 0, 0, false),
+                    PayloadHeader::method_invocation(),
+                    None,
+                    Some(plist::Value::Integer((i as u64).into())),
+                )
+                .serialize();
+                server_writer.write_all(&push).await.unwrap();
+            }
+
+            // 3) Answer a correlated request while the unsolicited queue is completely full.
+            let req = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                Message::from_reader(&mut server_reader),
+            )
+            .await
+            .expect("timed out waiting for client ping")
+            .unwrap();
+            assert_eq!(req.data, Some(plist::Value::String("ping".into())));
+
+            let pong = Message::new(
+                MessageHeader::new(0, 1, req.message_header.identifier(), 1, 0, false),
+                PayloadHeader::return_value(),
+                None,
+                Some(plist::Value::String("pong".into())),
+            )
+            .serialize();
+            server_writer.write_all(&pong).await.unwrap();
+
+            // 4) After client drains the queue, send one more unsolicited push.
+            send_post_drain_rx.await.unwrap();
+            let post_drain = Message::new(
+                MessageHeader::new(0, 1, 9999, 0, 0, false),
+                PayloadHeader::method_invocation(),
+                None,
+                Some(plist::Value::String("after-drain".into())),
+            )
+            .serialize();
+            server_writer.write_all(&post_drain).await.unwrap();
+            server_writer.flush().await.unwrap();
+            // Keep the peer stream open until the client has read `after-drain`.
+            let _ = done_rx.await;
+        });
+
+        // Correlated reply must complete even while channel 0's unsolicited queue is full.
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call_method_with_reply(0, Some("ping"), None),
+        )
+        .await
+        .expect("correlated reply deadlocked behind full unsolicited queue")
+        .unwrap();
+        assert_eq!(reply.data, Some(plist::Value::String("pong".into())));
+
+        let queue = client.get_channel_queue(0).await.unwrap();
+        assert_eq!(queue.dropped_unsolicited().await, overflow as u64);
+
+        // The uncorrelated reply must never be evicted by unsolicited pushes.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.message_header.identifier(), 500);
+        assert_eq!(
+            first.data,
+            Some(plist::Value::String("uncorrelated-reply".into()))
+        );
+
+        // The oldest `overflow` unsolicited pushes were evicted; the newest MAX_UNSOLICITED_QUEUE remain in order.
+        for expected_idx in overflow..total_pushes {
+            let msg =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(msg.message_header.identifier(), 1000 + expected_idx as u32);
+            assert_eq!(
+                msg.data,
+                Some(plist::Value::Integer((expected_idx as u64).into()))
+            );
+        }
+
+        // After draining, unsolicited_len is reset so another push is accepted without dropping.
+        send_post_drain_tx.send(()).unwrap();
+        let after = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.message_header.identifier(), 9999);
+        assert_eq!(after.data, Some(plist::Value::String("after-drain".into())));
+        assert_eq!(queue.dropped_unsolicited().await, overflow as u64);
+
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_routes_control_and_handler_messages_by_value() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (mut server_reader, mut server_writer) = tokio::io::split(server_stream);
+        let mut client = RemoteServerClient::new(client_stream);
+
+        let mut root = client.root_channel().detach();
+        root.set_incoming_handler(|msg: &Message| {
+            Box::pin(async move {
+                match msg.data.as_ref().and_then(plist::Value::as_string) {
+                    Some("handle-reply") => {
+                        Ok(IncomingHandlerOutcome::Reply(b"custom-reply".to_vec()))
+                    }
+                    Some("handle-ack") => Ok(IncomingHandlerOutcome::HandledNoReply),
+                    Some("handle-err") => {
+                        Err(IdeviceError::UnexpectedResponse("handler failed".into()))
+                    }
+                    _ => Ok(IncomingHandlerOutcome::Unhandled),
+                }
+            })
+        })
+        .await;
+
+        let mut caps = Dictionary::new();
+        caps.insert(
+            "com.example.service".into(),
+            plist::Value::Integer(1.into()),
+        );
+        let caps_encoded =
+            ns_keyed_archive::encode::encode_to_bytes(plist::Value::Dictionary(caps)).unwrap();
+        let caps_msg = Message::new(
+            MessageHeader::new(0, 1, 10, 0, 0, false),
+            PayloadHeader::method_invocation(),
+            Some(Aux::from_values(vec![AuxValue::Array(caps_encoded)])),
+            Some(plist::Value::String(
+                "_notifyOfPublishedCapabilities:".into(),
+            )),
+        )
+        .serialize();
+
+        let mk_msg = |id: u32, name: &str, expects_reply: bool| {
+            Message::new(
+                MessageHeader::new(0, 1, id, 0, 0, expects_reply),
+                PayloadHeader::method_invocation(),
+                None,
+                Some(plist::Value::String(name.into())),
+            )
+            .serialize()
+        };
+
+        server_writer.write_all(&caps_msg).await.unwrap();
+        server_writer
+            .write_all(&mk_msg(20, "handle-reply", true))
+            .await
+            .unwrap();
+        server_writer
+            .write_all(&mk_msg(21, "handle-ack", true))
+            .await
+            .unwrap();
+        server_writer
+            .write_all(&mk_msg(22, "handle-err", false))
+            .await
+            .unwrap();
+        server_writer
+            .write_all(&mk_msg(23, "pass-through", false))
+            .await
+            .unwrap();
+        server_writer.flush().await.unwrap();
+
+        // Capabilities handshake completes AND the message remains observable on channel 0.
+        let received_caps = client
+            .wait_for_capabilities(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            received_caps.get("com.example.service"),
+            Some(&plist::Value::Integer(1.into()))
+        );
+
+        // Handler replies are written back to the peer.
+        let reply1 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Message::from_reader(&mut server_reader),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply1.message_header.identifier(), 20);
+        assert_eq!(reply1.message_header.conversation_index(), 1);
+        assert_eq!(reply1.raw_data.as_deref(), Some(b"custom-reply".as_slice()));
+
+        let reply2 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Message::from_reader(&mut server_reader),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply2.message_header.identifier(), 21);
+        assert_eq!(reply2.message_header.conversation_index(), 1);
+        assert!(reply2.data.is_none());
+
+        // Channel 0 receives: capabilities hello, handler-error fallback, and unhandled pass-through.
+        let m1 = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1.message_header.identifier(), 10);
+        assert_eq!(
+            m1.data,
+            Some(plist::Value::String(
+                "_notifyOfPublishedCapabilities:".into()
+            ))
+        );
+
+        let m2 = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.message_header.identifier(), 22);
+        assert_eq!(m2.data, Some(plist::Value::String("handle-err".into())));
+
+        let m3 = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_message(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3.message_header.identifier(), 23);
+        assert_eq!(m3.data, Some(plist::Value::String("pass-through".into())));
     }
 }
