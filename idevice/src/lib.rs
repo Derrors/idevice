@@ -58,7 +58,7 @@ use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};
 use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
 use rustls::{crypto::CryptoProvider, pki_types::ServerName};
-use std::io::{self, BufWriter};
+use std::io;
 #[cfg(all(feature = "openssl", not(feature = "rustls")))]
 use std::sync::Arc;
 use thiserror::Error;
@@ -462,14 +462,12 @@ impl Idevice {
         if let Some(socket) = &mut self.socket {
             debug!("Sending plist: {}", pretty_print_plist(&message));
 
-            let buf = Vec::new();
-            let mut writer = BufWriter::new(buf);
-            message.to_writer_xml(&mut writer)?;
-            let message = writer.into_inner().unwrap();
-            let message = String::from_utf8(message)?;
-            let len = message.len() as u32;
-            socket.write_all(&len.to_be_bytes()).await?;
-            socket.write_all(message.as_bytes()).await?;
+            let mut frame = vec![0u8; 4];
+            message.to_writer_xml(&mut frame)?;
+            let len = u32::try_from(frame.len() - 4)
+                .map_err(|_| IdeviceError::UnexpectedResponse("plist exceeds u32 length".into()))?;
+            frame[..4].copy_from_slice(&len.to_be_bytes());
+            socket.write_all(&frame).await?;
             socket.flush().await?;
             Ok(())
         } else {
@@ -492,13 +490,13 @@ impl Idevice {
         if let Some(socket) = &mut self.socket {
             debug!("Sending plist: {}", pretty_print_plist(&message));
 
-            let buf = Vec::new();
-            let mut writer = BufWriter::new(buf);
-            message.to_writer_binary(&mut writer)?;
-            let message = writer.into_inner().unwrap();
-            let len = message.len() as u32;
-            socket.write_all(&len.to_be_bytes()).await?;
-            socket.write_all(&message).await?;
+            let mut frame = vec![0u8; 4];
+            message.to_writer_binary(&mut frame)?;
+            let len = u32::try_from(frame.len() - 4).map_err(|_| {
+                IdeviceError::UnexpectedResponse("bplist exceeds u32 length".into())
+            })?;
+            frame[..4].copy_from_slice(&len.to_be_bytes());
+            socket.write_all(&frame).await?;
             socket.flush().await?;
             Ok(())
         } else {
@@ -1491,5 +1489,88 @@ mod error_display_tests {
             matches!(err, IdeviceError::Socket(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
             "expected UnexpectedEof socket error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_plist_and_send_bplist_coalesce_header_and_body_into_single_write() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Debug)]
+        struct WriteCountingStream {
+            inner: tokio::io::DuplexStream,
+            writes: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for WriteCountingStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for WriteCountingStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(4096);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut sender = Idevice::new(
+            Box::new(WriteCountingStream {
+                inner: client,
+                writes: Arc::clone(&writes),
+            }),
+            "sender",
+        );
+        let mut receiver = Idevice::new(Box::new(server), "receiver");
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert("Request".into(), "QueryType".into());
+        dict.insert("Count".into(), 42u64.into());
+        let value = plist::Value::Dictionary(dict);
+
+        // 1) XML plist sends length prefix + body in a single `poll_write`.
+        sender.send_plist(value.clone()).await.unwrap();
+        assert_eq!(
+            writes.load(Ordering::Acquire),
+            1,
+            "send_plist must issue a single write_all combining length header and XML body"
+        );
+        let got_xml = receiver.read_plist_value().await.unwrap();
+        assert_eq!(got_xml, value);
+
+        // 2) Binary plist also sends length prefix + body in a single `poll_write`.
+        writes.store(0, Ordering::Release);
+        sender.send_bplist(value.clone()).await.unwrap();
+        assert_eq!(
+            writes.load(Ordering::Acquire),
+            1,
+            "send_bplist must issue a single write_all combining length header and binary body"
+        );
+        let got_bin = receiver.read_plist_value().await.unwrap();
+        assert_eq!(got_bin, value);
     }
 }
