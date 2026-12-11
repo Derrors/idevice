@@ -352,7 +352,7 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
         )
         .encode(transfer_id)?;
         self.h2_client.send(preamble, stream_id).await?;
-        self.h2_client.send(data.to_vec(), stream_id).await?;
+        self.h2_client.send_slice(data, stream_id, false).await?;
         self.h2_client
             .send_end_stream(Vec::new(), stream_id)
             .await?;
@@ -384,4 +384,97 @@ fn xpc_body_len(buf: &[u8]) -> usize {
     u64::from_le_bytes([
         buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
     ]) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xpc::http2::frame::Frame;
+    use tokio::io::AsyncReadExt;
+
+    async fn read_peer_frame(peer: &mut tokio::io::DuplexStream) -> Frame {
+        let mut hdr = [0u8; 9];
+        tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_exact(&mut hdr))
+            .await
+            .expect("timed out waiting for HTTP/2 frame header")
+            .unwrap();
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let mut raw = Vec::with_capacity(9 + len);
+        raw.extend_from_slice(&hdr);
+        if len > 0 {
+            let mut body = vec![0u8; len];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                peer.read_exact(&mut body),
+            )
+            .await
+            .expect("timed out waiting for HTTP/2 frame body")
+            .unwrap();
+            raw.extend_from_slice(&body);
+        }
+        Frame::parse(&raw).unwrap().unwrap().0
+    }
+
+    #[tokio::test]
+    async fn send_file_transfer_streams_borrowed_multi_frame_payload_with_preamble_and_end_stream()
+    {
+        let (client_io, mut peer_io) = tokio::io::duplex(256 * 1024);
+        let mut client = RemoteXpcClient::new(client_io).await.unwrap();
+
+        let mut magic = [0u8; 24];
+        peer_io.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // Send a 40 KiB borrowed slice (spans 3 HTTP/2 16 KiB DATA frames) without cloning into Vec.
+        let payload: Vec<u8> = (0..40 * 1024usize).map(|i| ((i * 7) % 251) as u8).collect();
+        let transfer_id = 0x1234_5678u64;
+        client
+            .send_file_transfer(transfer_id, &payload)
+            .await
+            .unwrap();
+
+        // 1) HEADERS opening FIRST_OUTBOUND_FILE_STREAM (stream 5).
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Headers(h) => assert_eq!(h.stream_id, FIRST_OUTBOUND_FILE_STREAM),
+            other => panic!("expected HEADERS frame, got {other:?}"),
+        }
+
+        // 2) First DATA frame is the XPC file-transfer preamble.
+        let expected_preamble = XPCMessage::new(
+            Some(XPCFlag::FileTxStreamRequest | XPCFlag::AlwaysSet),
+            None,
+            Some(transfer_id),
+        )
+        .encode(transfer_id)
+        .unwrap();
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, FIRST_OUTBOUND_FILE_STREAM);
+                assert!(!d.end_stream);
+                assert_eq!(d.payload, expected_preamble);
+            }
+            other => panic!("expected preamble DATA frame, got {other:?}"),
+        }
+
+        // 3) Subsequent DATA frames carry the exact 40 KiB payload, followed by END_STREAM.
+        let mut received = Vec::new();
+        let mut saw_end_stream = false;
+        while !saw_end_stream {
+            match read_peer_frame(&mut peer_io).await {
+                Frame::Data(d) => {
+                    assert_eq!(d.stream_id, FIRST_OUTBOUND_FILE_STREAM);
+                    received.extend_from_slice(&d.payload);
+                    if d.end_stream {
+                        saw_end_stream = true;
+                    }
+                }
+                other => panic!("expected DATA frame, got {other:?}"),
+            }
+        }
+        assert_eq!(received, payload);
+        assert_eq!(
+            client.next_outbound_file_stream,
+            FIRST_OUTBOUND_FILE_STREAM + 2
+        );
+    }
 }

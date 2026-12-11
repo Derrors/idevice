@@ -11,8 +11,8 @@
 //! its RTP payload can be discarded.
 
 use serde::Deserialize;
-use std::{borrow::Cow, collections::BTreeSet, fmt};
-use web_time::{SystemTime, UNIX_EPOCH};
+use std::{borrow::Cow, collections::BTreeSet, fmt, sync::OnceLock, time::Duration};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     IdeviceError, ReadWrite, RemoteXpcClient, obf,
@@ -377,25 +377,54 @@ pub struct TouchscreenContact {
     pub y: u16,
 }
 
-/// A 48-bit monotonic timestamp for HID reports. The gesture recognizer only
-/// cares about monotonicity and inter-frame deltas, so wall-clock nanoseconds
-/// (truncated to 48 bits) are sufficient.
+const TIMESTAMP_48_MASK: u64 = (1u64 << 48) - 1;
+
+#[derive(Clone, Copy)]
+struct MonotonicTimestampClock {
+    base_nanos: u64,
+    anchor: Instant,
+}
+
+impl MonotonicTimestampClock {
+    fn new(wall: SystemTime, anchor: Instant) -> Self {
+        let base_nanos = wall
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Self { base_nanos, anchor }
+    }
+
+    fn now(&self) -> u64 {
+        self.at_elapsed(self.anchor.elapsed())
+    }
+
+    fn at_elapsed(&self, elapsed: Duration) -> u64 {
+        self.base_nanos.wrapping_add(elapsed.as_nanos() as u64) & TIMESTAMP_48_MASK
+    }
+}
+
+fn default_timestamp_clock() -> &'static MonotonicTimestampClock {
+    static CLOCK: OnceLock<MonotonicTimestampClock> = OnceLock::new();
+    CLOCK.get_or_init(|| MonotonicTimestampClock::new(SystemTime::now(), Instant::now()))
+}
+
+/// A 48-bit monotonic timestamp for HID reports.
+///
+/// Anchored once to wall-clock nanoseconds at first use and advanced solely by
+/// monotonic [`Instant::elapsed`], so process restarts continue near real time
+/// while NTP wall-clock step-backs cannot make timestamps go backwards.
 fn default_timestamp() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos & ((1u64 << 48) - 1)
+    default_timestamp_clock().now()
 }
 
 /// Build a 19-byte gesture/pointer HID report
 ///
 /// `x`/`y` are signed 32-bit. `timestamp` is a 48-bit monotonic value; pass
-/// `None` to use the current wall clock.
+/// `None` to use the default monotonic timestamp.
 ///
 /// Layout: `[0x13][x:i32 LE][y:i32 LE][00 00][ts:6 LE][00 00]`.
 pub fn build_digitizer_report(x: i32, y: i32, timestamp: Option<u64>) -> Vec<u8> {
-    let ts = timestamp.unwrap_or_else(default_timestamp) & ((1u64 << 48) - 1);
+    let ts = timestamp.unwrap_or_else(default_timestamp) & TIMESTAMP_48_MASK;
     let mut r = Vec::with_capacity(19);
     r.push(DIGITIZER_REPORT_ID);
     r.extend_from_slice(&x.to_le_bytes());
@@ -410,7 +439,7 @@ pub fn build_digitizer_report(x: i32, y: i32, timestamp: Option<u64>) -> Vec<u8>
 ///
 /// `state` is [`TOUCHSCREEN_STATE_CONTACT`] (a touch sample at `x`/`y`) or
 /// [`TOUCHSCREEN_STATE_RELEASE`] (lift). `x`/`y` are unsigned 16-bit. Pass
-/// `timestamp = None` to use the current wall clock.
+/// `timestamp = None` to use the default monotonic timestamp.
 ///
 /// Layout: `[0x09 0x01 0x05 state][x:u16 LE][y:u16 LE][32×00][02 00 00 00][ts:6 LE][8×00]`.
 pub fn build_touchscreen_report(state: u8, x: u16, y: u16, timestamp: Option<u64>) -> Vec<u8> {
@@ -475,7 +504,7 @@ fn multitap_contacts(positions: &[(u16, u16)]) -> Result<Vec<TouchscreenContact>
 }
 
 fn new_touchscreen_report(contact_count: u8, timestamp: Option<u64>) -> Vec<u8> {
-    let ts = timestamp.unwrap_or_else(default_timestamp) & ((1u64 << 48) - 1);
+    let ts = timestamp.unwrap_or_else(default_timestamp) & TIMESTAMP_48_MASK;
     let mut r = vec![0; TOUCHSCREEN_REPORT_SIZE];
     r[0] = TOUCHSCREEN_REPORT_ID;
     r[1] = contact_count;
@@ -1233,6 +1262,93 @@ mod tests {
         // A timestamp above 48 bits must be masked, not overflow the 6-byte field.
         let r = build_digitizer_report(0, 0, Some(u64::MAX));
         assert_eq!(&r[11..17], &[0xFF; 6]);
+    }
+
+    #[test]
+    fn default_timestamp_anchors_once_and_advances_monotonically() {
+        let clock_a = default_timestamp_clock();
+        let clock_b = default_timestamp_clock();
+        assert!(std::ptr::eq(clock_a, clock_b));
+        assert_ne!(
+            clock_a.base_nanos, 0,
+            "anchor should be seeded from wall-clock time to survive restarts"
+        );
+
+        let t1 = default_timestamp();
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = default_timestamp();
+
+        assert!(t1 <= TIMESTAMP_48_MASK);
+        assert!(t2 <= TIMESTAMP_48_MASK);
+        let delta = t2.wrapping_sub(t1) & TIMESTAMP_48_MASK;
+        assert!(
+            delta >= Duration::from_millis(1).as_nanos() as u64
+                && delta < Duration::from_secs(10).as_nanos() as u64,
+            "expected monotonic advance >= 1ms and < 10s, got delta={delta}ns (t1={t1}, t2={t2})"
+        );
+
+        // Default timestamps embedded in reports also stay within 48 bits and advance.
+        let decode_ts = |bytes: &[u8]| {
+            let mut buf = [0u8; 8];
+            buf[..6].copy_from_slice(bytes);
+            u64::from_le_bytes(buf)
+        };
+        let dig = build_digitizer_report(1, 2, None);
+        let ts_dig = decode_ts(&dig[11..17]);
+        let touch = build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, 10, 20, None);
+        let ts_touch = decode_ts(&touch[44..50]);
+        let kbd = build_main_keyboard_report(&[0; MAIN_KEYBOARD_USAGE_BITMAP_BYTES]);
+        let ts_kbd = decode_ts(&kbd[31..37]);
+        assert!(
+            ts_dig.wrapping_sub(t2) & TIMESTAMP_48_MASK < Duration::from_secs(10).as_nanos() as u64
+        );
+        assert!(
+            ts_touch.wrapping_sub(ts_dig) & TIMESTAMP_48_MASK
+                < Duration::from_secs(10).as_nanos() as u64
+        );
+        assert!(
+            ts_kbd.wrapping_sub(ts_touch) & TIMESTAMP_48_MASK
+                < Duration::from_secs(10).as_nanos() as u64
+        );
+    }
+
+    #[test]
+    fn monotonic_timestamp_clock_masks_48_bits_wraps_and_ignores_wall_clock_drift() {
+        let near_wrap = UNIX_EPOCH + Duration::from_nanos(TIMESTAMP_48_MASK - 9);
+        let wrap_clock = MonotonicTimestampClock::new(near_wrap, Instant::now());
+        assert_eq!(wrap_clock.at_elapsed(Duration::ZERO), TIMESTAMP_48_MASK - 9);
+        assert_eq!(
+            wrap_clock.at_elapsed(Duration::from_nanos(9)),
+            TIMESTAMP_48_MASK
+        );
+        assert_eq!(wrap_clock.at_elapsed(Duration::from_nanos(10)), 0);
+        assert_eq!(wrap_clock.at_elapsed(Duration::from_nanos(25)), 15);
+
+        // High bits above 48 are masked off.
+        let high_bits = UNIX_EPOCH + Duration::from_nanos(1u64 << 48);
+        let masked_clock = MonotonicTimestampClock::new(high_bits, Instant::now());
+        assert_eq!(masked_clock.at_elapsed(Duration::ZERO), 0);
+        assert_eq!(masked_clock.at_elapsed(Duration::from_nanos(7)), 7);
+
+        // `now()` advances strictly from the anchored `base_nanos + anchor.elapsed()`,
+        // never re-reading wall clock (so NTP step-backs or wall-clock drift cannot move it).
+        let anchored_base = 123_456_789u64;
+        let anchored_clock = MonotonicTimestampClock::new(
+            UNIX_EPOCH + Duration::from_nanos(anchored_base),
+            Instant::now(),
+        );
+        let n1 = anchored_clock.now();
+        std::thread::sleep(Duration::from_millis(2));
+        let n2 = anchored_clock.now();
+        assert!(
+            n1 >= anchored_base && n1 < anchored_base + Duration::from_secs(5).as_nanos() as u64,
+            "now() must stay anchored to base_nanos, got {n1}"
+        );
+        assert!(
+            n2 >= n1 + Duration::from_millis(1).as_nanos() as u64
+                && n2 < anchored_base + Duration::from_secs(5).as_nanos() as u64,
+            "now() must advance monotonically from anchor, got n1={n1}, n2={n2}"
+        );
     }
 
     #[test]

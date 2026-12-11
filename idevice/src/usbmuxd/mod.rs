@@ -463,6 +463,9 @@ impl UsbmuxdConnection {
         Ok(())
     }
 
+    /// Maximum allowed usbmuxd plist payload size (16 MiB).
+    const MAX_PLIST_BYTES: usize = 16 * 1024 * 1024;
+
     /// Reads a PLIST message from usbmuxd
     async fn read_plist(&mut self) -> Result<plist::Dictionary, IdeviceError> {
         let mut header_buffer = [0; 16];
@@ -474,11 +477,21 @@ impl UsbmuxdConnection {
             debug!("body size hint from usbmuxd is too small");
             return Err(IdeviceError::Usbmuxd(UsbmuxdError::BadCommand));
         }
-        let packet_size = packet_size - 16;
-        debug!("Reading {packet_size} bytes from muxer");
+        let body_size = (packet_size - 16) as usize;
+        if body_size > Self::MAX_PLIST_BYTES {
+            debug!(
+                "body size hint from usbmuxd exceeds limit: {body_size} > {}",
+                Self::MAX_PLIST_BYTES
+            );
+            return Err(IdeviceError::UnexpectedResponse(format!(
+                "usbmuxd plist too large: {body_size} bytes (max {})",
+                Self::MAX_PLIST_BYTES
+            )));
+        }
+        debug!("Reading {body_size} bytes from muxer");
 
-        let mut body_buffer = vec![0; packet_size as usize];
-        self.socket.read_exact(&mut body_buffer).await?;
+        let mut body_buffer = Vec::new();
+        crate::read_exact_growing(&mut self.socket, body_size, &mut body_buffer).await?;
 
         let res = plist::from_bytes(&body_buffer)?;
         debug!("Read from muxer: {}", crate::pretty_print_dictionary(&res));
@@ -509,5 +522,80 @@ impl UsbmuxdDevice {
             network_session: Default::default(),
             label,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mux_header(total_len: u32) -> [u8; 16] {
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&total_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&UsbmuxdConnection::XML_PLIST_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&UsbmuxdConnection::PLIST_MESSAGE_TYPE.to_le_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        hdr
+    }
+
+    #[tokio::test]
+    async fn read_plist_enforces_size_cap_and_reads_valid_and_truncated_frames() {
+        // 1) Valid XML plist parses cleanly via `read_exact_growing`.
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <plist version=\"1.0\"><dict><key>MessageType</key><string>Result</string>\
+            <key>Number</key><integer>0</integer></dict></plist>";
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut frame = mux_header((16 + xml.len()) as u32).to_vec();
+        frame.extend_from_slice(xml);
+        peer.write_all(&frame).await.unwrap();
+        let mut conn = UsbmuxdConnection::new(Box::new(client), 1);
+        let dict = conn.read_plist().await.expect("valid usbmuxd plist");
+        assert_eq!(
+            dict.get("Number").and_then(plist::Value::as_signed_integer),
+            Some(0)
+        );
+
+        // 2) Packet length < 17 is rejected with BadCommand.
+        let (client, mut peer) = tokio::io::duplex(64);
+        peer.write_all(&mux_header(16)).await.unwrap();
+        let mut conn = UsbmuxdConnection::new(Box::new(client), 1);
+        assert!(matches!(
+            conn.read_plist().await,
+            Err(IdeviceError::Usbmuxd(UsbmuxdError::BadCommand))
+        ));
+
+        // 3) Packet body exceeding MAX_PLIST_BYTES (16 MiB + 1) is rejected BEFORE reading body.
+        let (client, mut peer) = tokio::io::duplex(64);
+        let over_cap = (16 + UsbmuxdConnection::MAX_PLIST_BYTES + 1) as u32;
+        peer.write_all(&mux_header(over_cap)).await.unwrap();
+        // Keep `peer` alive without writing body bytes: if the cap weren't checked before
+        // reading, `read_plist` would block waiting for 16 MiB+1 bytes instead of erroring immediately.
+        let mut conn = UsbmuxdConnection::new(Box::new(client), 1);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), conn.read_plist())
+            .await
+            .expect("oversized usbmuxd frame must fail immediately without waiting for body")
+            .expect_err("oversized usbmuxd frame must be rejected");
+        assert!(
+            matches!(err, IdeviceError::UnexpectedResponse(_)),
+            "{err:?}"
+        );
+        drop(peer);
+
+        // 4) Large-within-cap truncated frame (claims 16 MiB, peer closes after 8 bytes) fails
+        //    with UnexpectedEof via `read_exact_growing`.
+        let (client, mut peer) = tokio::io::duplex(64);
+        let at_cap = (16 + UsbmuxdConnection::MAX_PLIST_BYTES) as u32;
+        peer.write_all(&mux_header(at_cap)).await.unwrap();
+        peer.write_all(b"partial!").await.unwrap();
+        drop(peer);
+        let mut conn = UsbmuxdConnection::new(Box::new(client), 1);
+        let err = conn
+            .read_plist()
+            .await
+            .expect_err("truncated 16 MiB frame must return UnexpectedEof");
+        assert!(
+            matches!(err, IdeviceError::Socket(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
+            "{err:?}"
+        );
     }
 }

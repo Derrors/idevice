@@ -53,6 +53,9 @@ pub struct Http2Client<R: ReadWrite> {
     /// across reads keeps [`Self::pump`] cancellation-safe: a partially-received
     /// frame survives a dropped read.
     recv_buf: Vec<u8>,
+    /// Reusable heap-allocated scratch buffer for [`Self::next_frame`] reads so
+    /// a 16 KiB array never inflates the stack/future size of async callers.
+    read_scratch: Box<[u8]>,
     /// Outbound HTTP/2 frame bytes queued for `inner` that have not finished
     /// writing yet. Persisting this across awaits keeps control-frame writes in
     /// [`Self::pump`] cancellation-safe so dropping a `read` future or hitting a
@@ -88,6 +91,7 @@ impl<R: ReadWrite> Http2Client<R> {
             stream_unacked_recv: HashMap::new(),
             flow_control_timeout: DEFAULT_FLOW_CONTROL_TIMEOUT,
             recv_buf: Vec::new(),
+            read_scratch: vec![0u8; 16384].into_boxed_slice(),
             write_buf: Vec::new(),
             write_pos: 0,
             poisoned: false,
@@ -178,8 +182,7 @@ impl<R: ReadWrite> Http2Client<R> {
                     return Err(e);
                 }
             }
-            let mut tmp = [0u8; 16384];
-            let n = match self.inner.read(&mut tmp).await {
+            let n = match self.inner.read(&mut self.read_scratch).await {
                 Ok(n) => n,
                 Err(e) => {
                     self.poisoned = true;
@@ -192,7 +195,7 @@ impl<R: ReadWrite> Http2Client<R> {
                     "HTTP/2 connection closed by peer".into(),
                 ));
             }
-            self.recv_buf.extend_from_slice(&tmp[..n]);
+            self.recv_buf.extend_from_slice(&self.read_scratch[..n]);
         }
     }
 
@@ -248,7 +251,7 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
-        self.send_inner(payload, stream_id, false).await
+        self.send_slice(&payload, stream_id, false).await
     }
 
     /// Sends `payload` and closes our half of the stream with END_STREAM.
@@ -261,12 +264,15 @@ impl<R: ReadWrite> Http2Client<R> {
         payload: Vec<u8>,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
-        self.send_inner(payload, stream_id, true).await
+        self.send_slice(&payload, stream_id, true).await
     }
 
-    async fn send_inner(
+    /// Internal borrowed-slice send path so callers like
+    /// [`crate::xpc::RemoteXpcClient::send_file_transfer`] do not need to clone
+    /// large `&[u8]` payloads into a `Vec<u8>` before framing.
+    pub(crate) async fn send_slice(
         &mut self,
-        payload: Vec<u8>,
+        payload: &[u8],
         stream_id: u32,
         end_stream: bool,
     ) -> Result<(), IdeviceError> {
@@ -1318,5 +1324,50 @@ mod tests {
             peer_io.write_all(&next).await.unwrap();
             assert_eq!(client.read(3).await.unwrap(), b"ok");
         }
+    }
+
+    #[tokio::test]
+    async fn http2_futures_keep_read_scratch_off_stack_and_read_large_frames() {
+        let (client_io, mut peer_io) = tokio::io::duplex(128 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        read_magic(&mut peer_io).await;
+
+        {
+            let next_fut = client.next_frame();
+            assert!(
+                std::mem::size_of_val(&next_fut) < 4096,
+                "next_frame() future must not embed 16 KiB stack buffer, got {} bytes",
+                std::mem::size_of_val(&next_fut)
+            );
+        }
+        {
+            let read_fut = client.read(1);
+            assert!(
+                std::mem::size_of_val(&read_fut) < 4096,
+                "read() future must not embed 16 KiB stack buffer, got {} bytes",
+                std::mem::size_of_val(&read_fut)
+            );
+        }
+        {
+            let send_fut = client.send(Vec::new(), 1);
+            assert!(
+                std::mem::size_of_val(&send_fut) < 4096,
+                "send() future must not embed 16 KiB stack buffer, got {} bytes",
+                std::mem::size_of_val(&send_fut)
+            );
+        }
+
+        // Functional check: reading a >16 KiB DATA frame across multiple `read_scratch` cycles succeeds.
+        let payload: Vec<u8> = (0..24 * 1024usize).map(|i| (i % 251) as u8).collect();
+        let frame = DataFrame {
+            stream_id: 1,
+            payload: payload.clone(),
+            wire_len: payload.len() as u32,
+            end_stream: false,
+        }
+        .serialize();
+        peer_io.write_all(&frame).await.unwrap();
+        let got = client.read(1).await.unwrap();
+        assert_eq!(got, payload);
     }
 }

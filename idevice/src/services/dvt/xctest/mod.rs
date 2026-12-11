@@ -1684,7 +1684,7 @@ async fn install_early_xctest_handler<R: ReadWrite + 'static>(
     xctest_config: XCTestConfiguration,
 ) {
     main_channel
-        .set_incoming_handler(move |msg: Message| {
+        .set_incoming_handler(move |msg: &Message| {
             let xctest_config = xctest_config.clone();
             Box::pin(async move {
                 let method = match msg.data.as_ref() {
