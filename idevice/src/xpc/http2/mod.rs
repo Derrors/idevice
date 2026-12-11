@@ -251,7 +251,7 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
-        self.send_inner(payload, stream_id, false).await
+        self.send_slice(&payload, stream_id, false).await
     }
 
     /// Sends `payload` and closes our half of the stream with END_STREAM.
@@ -264,12 +264,15 @@ impl<R: ReadWrite> Http2Client<R> {
         payload: Vec<u8>,
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
-        self.send_inner(payload, stream_id, true).await
+        self.send_slice(&payload, stream_id, true).await
     }
 
-    async fn send_inner(
+    /// Internal borrowed-slice send path so callers like
+    /// [`crate::xpc::RemoteXpcClient::send_file_transfer`] do not need to clone
+    /// large `&[u8]` payloads into a `Vec<u8>` before framing.
+    pub(crate) async fn send_slice(
         &mut self,
-        payload: Vec<u8>,
+        payload: &[u8],
         stream_id: u32,
         end_stream: bool,
     ) -> Result<(), IdeviceError> {
