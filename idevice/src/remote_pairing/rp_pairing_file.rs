@@ -17,6 +17,12 @@ pub struct RpPairingFile {
     pub e_public_key: VerifyingKey,
     pub identifier: String,
     pub alt_irk: Option<Vec<u8>>,
+    /// Peer device's long-term Ed25519 verifying key captured during Pair-Setup (M5/M6).
+    /// Required for mutual authentication during Pair-Verify M2.
+    pub peer_public_key: Option<VerifyingKey>,
+    /// Peer device's pairing identifier captured during Pair-Setup (M5/M6).
+    /// Must match the identifier inside the decrypted Pair-Verify M2 envelope.
+    pub peer_identifier: Option<String>,
 }
 
 impl RpPairingFile {
@@ -40,6 +46,16 @@ impl RpPairingFile {
         self.alt_irk.as_deref()
     }
 
+    /// Returns the pinned peer device Ed25519 public key bytes (32 bytes), if paired.
+    pub fn peer_public_key_bytes(&self) -> Option<Vec<u8>> {
+        self.peer_public_key.map(|k| k.to_bytes().to_vec())
+    }
+
+    /// Returns the pinned peer device pairing identifier, if paired.
+    pub fn peer_identifier(&self) -> Option<&str> {
+        self.peer_identifier.as_deref()
+    }
+
     pub fn generate(sending_host: &str) -> Self {
         // Ed25519 private key (persistent signing key)
         let ed25519_private_key = SigningKey::generate(&mut rand::rng());
@@ -53,6 +69,8 @@ impl RpPairingFile {
             e_public_key: ed25519_public_key,
             identifier,
             alt_irk: None,
+            peer_public_key: None,
+            peer_identifier: None,
         }
     }
 
@@ -62,6 +80,8 @@ impl RpPairingFile {
         self.e_public_key = ed25519_public_key;
         self.e_private_key = ed25519_private_key;
         self.alt_irk = None;
+        self.peer_public_key = None;
+        self.peer_identifier = None;
     }
 
     /// Serialize to XML plist bytes.
@@ -81,6 +101,18 @@ impl RpPairingFile {
         );
         if let Some(irk) = &self.alt_irk {
             dict.insert("alt_irk".into(), plist::Value::Data(irk.clone()));
+        }
+        if let Some(peer_pk) = &self.peer_public_key {
+            dict.insert(
+                "peer_public_key".into(),
+                plist::Value::Data(peer_pk.to_bytes().to_vec()),
+            );
+        }
+        if let Some(peer_id) = &self.peer_identifier {
+            dict.insert(
+                "peer_identifier".into(),
+                plist::Value::String(peer_id.clone()),
+            );
         }
         plist_to_xml_bytes(&dict)
     }
@@ -137,11 +169,43 @@ impl RpPairingFile {
             }
         };
 
+        let peer_public_key = match p.remove("peer_public_key") {
+            None => None,
+            Some(val) => {
+                let bytes = val.into_data().filter(|b| b.len() == 32).ok_or_else(|| {
+                    IdeviceError::UnexpectedResponse(
+                        "invalid peer_public_key length in rppairing file".into(),
+                    )
+                })?;
+                let arr: [u8; 32] = bytes.try_into().unwrap();
+                let vk = VerifyingKey::from_bytes(&arr).map_err(|_| {
+                    IdeviceError::UnexpectedResponse(
+                        "invalid Ed25519 peer_public_key in rppairing file".into(),
+                    )
+                })?;
+                Some(vk)
+            }
+        };
+
+        let peer_identifier = match p.remove("peer_identifier") {
+            None => None,
+            Some(val) => {
+                let s = val.into_string().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    IdeviceError::UnexpectedResponse(
+                        "invalid peer_identifier in rppairing file".into(),
+                    )
+                })?;
+                Some(s)
+            }
+        };
+
         Ok(Self {
             e_private_key: private_key,
             e_public_key: public_key,
             identifier,
             alt_irk,
+            peer_public_key,
+            peer_identifier,
         })
     }
 
@@ -165,6 +229,8 @@ impl std::fmt::Debug for RpPairingFile {
             .field("e_public_key", &self.e_public_key)
             .field("identifier", &self.identifier)
             .field("alt_irk", &self.alt_irk.as_ref().map(|_| "<redacted>"))
+            .field("peer_public_key", &self.peer_public_key)
+            .field("peer_identifier", &self.peer_identifier)
             .finish()
     }
 }
@@ -180,5 +246,29 @@ mod tests {
         let dbg = format!("{rp:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("222, 173, 190, 239"));
+    }
+
+    #[test]
+    fn rp_pairing_file_roundtrips_peer_identity() {
+        let mut rp = RpPairingFile::generate("test-host");
+        let peer_sk = SigningKey::generate(&mut rand::rng());
+        let peer_vk = VerifyingKey::from(&peer_sk);
+        rp.alt_irk = Some(vec![0x11; 16]);
+        rp.peer_public_key = Some(peer_vk);
+        rp.peer_identifier = Some("PEER-UUID-1234".into());
+
+        let parsed = RpPairingFile::from_bytes(&rp.to_bytes()).expect("roundtrip");
+        assert_eq!(parsed.peer_public_key, Some(peer_vk));
+        assert_eq!(parsed.peer_identifier.as_deref(), Some("PEER-UUID-1234"));
+        assert_eq!(parsed.alt_irk(), Some(&[0x11; 16][..]));
+    }
+
+    #[test]
+    fn rp_pairing_file_rejects_corrupt_peer_public_key() {
+        let rp = RpPairingFile::generate("test-host");
+        let mut dict: Dictionary = plist::from_bytes(&rp.to_bytes()).unwrap();
+        dict.insert("peer_public_key".into(), plist::Value::Data(vec![1, 2, 3]));
+        let bytes = plist_to_xml_bytes(&dict);
+        assert!(RpPairingFile::from_bytes(&bytes).is_err());
     }
 }

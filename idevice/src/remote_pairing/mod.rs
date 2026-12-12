@@ -8,7 +8,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
-use ed25519_dalek::{Signature, Signer as _};
+use ed25519_dalek::{Signature, Signer as _, Verifier as _};
 use hkdf::Hkdf;
 use idevice_srp::{client::SrpClient, groups::G_3072};
 use plist_macro::plist;
@@ -38,7 +38,21 @@ pub use rp_pairing_file::RpPairingFile;
 pub use socket::{RpPairingSocket, RpPairingSocketProvider};
 #[cfg(feature = "openssl")]
 pub use tunnel::connect_tls_psk_tunnel;
-pub use tunnel::{CdTunnel, TunnelInfo, connect_tls_psk_tunnel_native};
+pub use tunnel::{
+    CdTunnel, TunnelInfo, connect_tls_psk_tunnel_native, connect_tls_psk_tunnel_native_with_mtu,
+};
+
+/// Constant-time byte-slice equality (returns `false` immediately only when lengths differ).
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
 
 const RPPAIRING_MAGIC: &[u8] = b"RPPairing";
 const WIRE_PROTOCOL_VERSION: u8 = 19;
@@ -113,12 +127,22 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     where
         Fut: std::future::Future<Output = String>,
     {
-        self.attempt_pair_verify().await?;
-
-        if self.validate_pairing(pairing_file).await.is_err() {
-            self.pair(pairing_file, pin_callback).await?;
+        if pairing_file.peer_public_key.is_none() || pairing_file.peer_identifier.is_none() {
+            // Fresh (or legacy unpinned) pairing file: request direct pair-setup
+            // without asking the peer to expect pair-verify first.
+            self.handshake(false).await?;
+            return self.pair(pairing_file, pin_callback).await;
         }
-        Ok(())
+
+        self.handshake(true).await?;
+
+        match self.validate_pairing(pairing_file).await {
+            Ok(()) => Ok(()),
+            Err(IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed)) => {
+                self.pair(pairing_file, pin_callback).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Returns peer device info captured during this client's successful `pair()` flow.
@@ -134,6 +158,17 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         &mut self,
         pairing_file: &mut RpPairingFile,
     ) -> Result<(), IdeviceError> {
+        let (expected_peer_key, expected_peer_id) = match (
+            pairing_file.peer_public_key,
+            pairing_file.peer_identifier.as_deref(),
+        ) {
+            (Some(pk), Some(id)) => (pk, id.to_owned()),
+            _ => {
+                warn!("RpPairingFile missing pinned peer_public_key or peer_identifier");
+                return Err(IdeviceError::DeviceIdentityVerification);
+            }
+        };
+
         let x_private_key = EphemeralSecret::random_from_rng(&mut rand::rng());
         let x_public_key = X25519PublicKey::from(&x_private_key);
 
@@ -177,43 +212,73 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             return Err(RemotePairingError::PairVerifyFailed.into());
         }
 
-        let device_public_key = match data
-            .iter()
-            .find(|x| x.tlv_type == tlv::PairingDataComponentType::PublicKey)
-        {
-            Some(d) => d,
-            None => {
-                warn!("No public key in TLV data");
-                return Err(IdeviceError::UnexpectedResponse(
-                    "missing public key in pair-verify TLV data".into(),
-                ));
-            }
-        };
-        let peer_pub_bytes: [u8; 32] = match device_public_key.data.as_slice().try_into() {
-            Ok(d) => d,
-            Err(_) => {
-                warn!("Device public key isn't the expected size");
-                return Err(IdeviceError::NotEnoughBytes(
-                    32,
-                    device_public_key.data.len(),
-                ));
-            }
-        };
+        let peer_pub_bytes: [u8; 32] =
+            tlv::collect_component_data(&data, tlv::PairingDataComponentType::PublicKey)
+                .try_into()
+                .map_err(|v: Vec<u8>| {
+                    warn!("Device X25519 public key isn't 32 bytes (got {})", v.len());
+                    IdeviceError::DeviceIdentityVerification
+                })?;
         let device_public_key = x25519_dalek::PublicKey::from(peer_pub_bytes);
         let shared_secret = x_private_key.diffie_hellman(&device_public_key);
-
-        // Save the raw shared secret as the encryption key for tunnel PSK
-        self.encryption_key = shared_secret.as_bytes().to_vec();
 
         // Derive encryption key with HKDF-SHA512
         let hk =
             Hkdf::<sha2::Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), shared_secret.as_bytes());
 
         let mut okm = [0u8; 32];
-        hk.expand(b"Pair-Verify-Encrypt-Info", &mut okm).unwrap();
+        hk.expand(b"Pair-Verify-Encrypt-Info", &mut okm)
+            .map_err(|_| IdeviceError::DeviceIdentityVerification)?;
 
         // ChaCha20Poly1305 AEAD cipher
         let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&okm));
+
+        // Mutual authentication: decrypt and verify the device's M2 identity proof
+        // BEFORE sending our M3 signature or trusting `shared_secret`.
+        let m2_encrypted =
+            tlv::collect_component_data(&data, tlv::PairingDataComponentType::EncryptedData);
+        if m2_encrypted.is_empty() {
+            warn!("Pair-Verify M2 missing EncryptedData");
+            return Err(IdeviceError::DeviceIdentityVerification);
+        }
+        let m2_plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(b"\x00\x00\x00\x00PV-Msg02"),
+                Payload {
+                    msg: &m2_encrypted,
+                    aad: &[],
+                },
+            )
+            .map_err(|e| {
+                warn!("Pair-Verify M2 decryption failed: {e:?}");
+                IdeviceError::DeviceIdentityVerification
+            })?;
+        let m2_inner = tlv::deserialize_tlv8(&m2_plaintext).map_err(|e| {
+            warn!("Pair-Verify M2 inner TLV malformed: {e:?}");
+            IdeviceError::DeviceIdentityVerification
+        })?;
+        let m2_peer_id =
+            tlv::collect_component_data(&m2_inner, tlv::PairingDataComponentType::Identifier);
+        if !ct_eq(&m2_peer_id, expected_peer_id.as_bytes()) {
+            warn!("Pair-Verify M2 peer identifier mismatch");
+            return Err(IdeviceError::DeviceIdentityVerification);
+        }
+        let m2_sig_bytes =
+            tlv::collect_component_data(&m2_inner, tlv::PairingDataComponentType::Signature);
+        let m2_sig = Signature::from_slice(&m2_sig_bytes).map_err(|_| {
+            warn!("Pair-Verify M2 missing or invalid 64-byte signature");
+            IdeviceError::DeviceIdentityVerification
+        })?;
+        let mut device_signbuf = Vec::with_capacity(32 + m2_peer_id.len() + 32);
+        device_signbuf.extend_from_slice(device_public_key.as_bytes());
+        device_signbuf.extend_from_slice(&m2_peer_id);
+        device_signbuf.extend_from_slice(x_public_key.as_bytes());
+        expected_peer_key
+            .verify(&device_signbuf, &m2_sig)
+            .map_err(|_| {
+                warn!("Pair-Verify M2 Ed25519 signature verification failed");
+                IdeviceError::DeviceIdentityVerification
+            })?;
 
         let ed25519_signing_key = &mut pairing_file.e_private_key;
 
@@ -244,7 +309,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                     aad: &[],
                 },
             )
-            .expect("encryption should not fail");
+            .map_err(RemotePairingError::ChachaEncryption)?;
 
         let msg = vec![
             tlv::TLV8Entry {
@@ -277,20 +342,19 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         let data = tlv::deserialize_tlv8(&data)?;
         debug!("Verify TLV: {data:#?}");
 
-        // Check if the device responded with an error (which is expected for a new pairing)
+        // Check if the device responded with an error (e.g. pairing forgotten on device)
         if data
             .iter()
             .any(|x| x.tlv_type == tlv::PairingDataComponentType::ErrorResponse)
         {
-            debug!(
-                "Verification failed, device reported an error. This is expected for a new pairing."
-            );
+            debug!("Verification failed in M4, device reported an error.");
             self.send_pair_verified_failed().await?;
-            // Return a specific error to the caller.
             return Err(RemotePairingError::PairVerifyFailed.into());
         }
 
-        // Re-derive main encryption ciphers from the X25519 shared secret
+        // Only commit the shared secret and derive main encryption ciphers after
+        // BOTH M2 (device identity) and M4 (host acceptance) succeed.
+        self.encryption_key = shared_secret.as_bytes().to_vec();
         let (cc, sc) = Self::derive_main_ciphers(&self.encryption_key);
         self.client_cipher = cc;
         self.server_cipher = sc;
@@ -316,7 +380,14 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     }
 
     pub async fn attempt_pair_verify(&mut self) -> Result<plist::Value, IdeviceError> {
-        debug!("Sending attemptPairVerify");
+        self.handshake(true).await
+    }
+
+    pub async fn handshake(
+        &mut self,
+        attempt_pair_verify: bool,
+    ) -> Result<plist::Value, IdeviceError> {
+        debug!("Sending handshake (attemptPairVerify={attempt_pair_verify})");
         self.inner
             .send_plain(
                 plist!({
@@ -325,7 +396,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                             "handshake": {
                                 "_0": {
                                     "hostOptions": {
-                                        "attemptPairVerify": true
+                                        "attemptPairVerify": attempt_pair_verify
                                     },
                                     "wireProtocolVersion": plist::Value::Integer(WIRE_PROTOCOL_VERSION.into()),
                                 }
@@ -370,10 +441,22 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
         let key = self.init_srp_context(&salt, &public_key, &pin).await?;
         let tlv = self.save_pair_record_on_peer(pairing_file, &key).await?;
-        let peer_device = peer_device::parse_peer_device_from_tlv(&tlv)?;
+        let verified = peer_device::verify_pair_setup_peer_identity(
+            &tlv,
+            &key,
+            b"Pair-Setup-Accessory-Sign-Salt",
+            b"Pair-Setup-Accessory-Sign-Info",
+        )?;
 
-        pairing_file.alt_irk = Some(peer_device.alt_irk.clone());
-        self.paired_peer_device = Some(peer_device);
+        self.encryption_key = key;
+        let (cc, sc) = Self::derive_main_ciphers(&self.encryption_key);
+        self.client_cipher = cc;
+        self.server_cipher = sc;
+
+        pairing_file.alt_irk = Some(verified.peer_device.alt_irk.clone());
+        pairing_file.peer_public_key = Some(verified.peer_public_key);
+        pairing_file.peer_identifier = Some(verified.peer_identifier);
+        self.paired_peer_device = Some(verified.peer_device);
 
         Ok(())
     }
@@ -604,16 +687,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         hk.expand(info, &mut setup_encryption_key)
             .expect("HKDF expand failed");
 
-        // Save the SRP session key as the encryption key
-        self.encryption_key = encryption_key.to_vec();
-
         pairing_file.recreate_signing_keys();
-        {
-            // Re-derive main ciphers from the SRP session key
-            let (cc, sc) = Self::derive_main_ciphers(encryption_key);
-            self.client_cipher = cc;
-            self.server_cipher = sc;
-        }
 
         let hk = Hkdf::<Sha512>::new(Some(b"Pair-Setup-Controller-Sign-Salt"), encryption_key);
 
@@ -682,20 +756,18 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         };
         debug!("ciphertext len: {}", ciphertext.len());
 
-        let tlv = tlv::serialize_tlv8(&[
-            tlv::TLV8Entry {
+        let mut m5_entries: Vec<tlv::TLV8Entry> = ciphertext
+            .chunks(255)
+            .map(|chunk| tlv::TLV8Entry {
                 tlv_type: tlv::PairingDataComponentType::EncryptedData,
-                data: ciphertext[..254].to_vec(),
-            },
-            tlv::TLV8Entry {
-                tlv_type: tlv::PairingDataComponentType::EncryptedData,
-                data: ciphertext[254..].to_vec(),
-            },
-            tlv::TLV8Entry {
-                tlv_type: tlv::PairingDataComponentType::State,
-                data: vec![0x05],
-            },
-        ]);
+                data: chunk.to_vec(),
+            })
+            .collect();
+        m5_entries.push(tlv::TLV8Entry {
+            tlv_type: tlv::PairingDataComponentType::State,
+            data: vec![0x05],
+        });
+        let tlv = tlv::serialize_tlv8(&m5_entries);
         let tlv = R::serialize_bytes(&tlv);
 
         debug!("Sending encrypted data");
@@ -744,7 +816,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                     aad: b"",
                 },
             )
-            .expect("decryption failure!");
+            .map_err(RemotePairingError::ChachaEncryption)?;
 
         let tlv = tlv::deserialize_tlv8(&plaintext)?;
 
@@ -926,5 +998,238 @@ impl<R: RpPairingSocketProvider> std::fmt::Debug for RemotePairingClient<R> {
             .field("sequence_number", &self.sequence_number)
             .field("sending_host", &self.sending_host)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{SigningKey, VerifyingKey};
+    use tokio::io::duplex;
+
+    fn build_m2_reply(
+        client_xpub: &[u8],
+        server_sk: &SigningKey,
+        server_id: &str,
+        tamper_sig: bool,
+        omit_encrypted: bool,
+    ) -> plist::Value {
+        let dev_xpriv = EphemeralSecret::random_from_rng(&mut rand::rng());
+        let dev_xpub = X25519PublicKey::from(&dev_xpriv);
+        let client_arr: [u8; 32] = client_xpub.try_into().unwrap();
+        let shared = dev_xpriv.diffie_hellman(&X25519PublicKey::from(client_arr));
+
+        let mut okm = [0u8; 32];
+        Hkdf::<Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), shared.as_bytes())
+            .expand(b"Pair-Verify-Encrypt-Info", &mut okm)
+            .unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&okm));
+
+        let mut signbuf = Vec::new();
+        signbuf.extend_from_slice(dev_xpub.as_bytes());
+        signbuf.extend_from_slice(server_id.as_bytes());
+        signbuf.extend_from_slice(client_xpub);
+        let mut sig = server_sk.sign(&signbuf).to_bytes();
+        if tamper_sig {
+            sig[0] ^= 0x80;
+        }
+
+        let inner = tlv::serialize_tlv8(&[
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Identifier,
+                data: server_id.as_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Signature,
+                data: sig.to_vec(),
+            },
+        ]);
+        let enc = cipher
+            .encrypt(
+                Nonce::from_slice(b"\x00\x00\x00\x00PV-Msg02"),
+                Payload {
+                    msg: &inner,
+                    aad: &[],
+                },
+            )
+            .unwrap();
+
+        let mut outer = vec![
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::State,
+                data: vec![0x02],
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::PublicKey,
+                data: dev_xpub.as_bytes().to_vec(),
+            },
+        ];
+        if !omit_encrypted {
+            outer.push(tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::EncryptedData,
+                data: enc,
+            });
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(tlv::serialize_tlv8(&outer));
+        plist!({
+            "event": {
+                "_0": {
+                    "pairingData": {
+                        "_0": {
+                            "data": encoded,
+                            "kind": "verifyManualPairing",
+                            "startNewSession": false
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    async fn run_mock_pv_server(
+        server_sock: tokio::io::DuplexStream,
+        server_sk: SigningKey,
+        server_id: String,
+        tamper_sig: bool,
+        omit_encrypted: bool,
+        expect_m3: bool,
+    ) -> bool {
+        let mut sock = RpPairingSocket::new_device(server_sock);
+        let m1_msg = sock.recv_plain().await.unwrap();
+        let m1_b64 = m1_msg
+            .get_by("event")
+            .and_then(|v| v.get_by("_0"))
+            .and_then(|v| v.get_by("pairingData"))
+            .and_then(|v| v.get_by("_0"))
+            .and_then(|v| v.get_by("data"))
+            .and_then(|v| v.as_string())
+            .unwrap();
+        let m1_tlv = tlv::deserialize_tlv8(
+            &base64::engine::general_purpose::STANDARD
+                .decode(m1_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        let client_xpub =
+            tlv::collect_component_data(&m1_tlv, tlv::PairingDataComponentType::PublicKey);
+
+        let m2 = build_m2_reply(
+            &client_xpub,
+            &server_sk,
+            &server_id,
+            tamper_sig,
+            omit_encrypted,
+        );
+        sock.send_plain(m2, 0).await.unwrap();
+
+        if !expect_m3 {
+            // Client must drop/abort without ever sending M3!
+            return sock.recv_plain().await.is_err();
+        }
+        let _m3 = sock.recv_plain().await.unwrap();
+        let m4_tlv = tlv::serialize_tlv8(&[tlv::TLV8Entry {
+            tlv_type: tlv::PairingDataComponentType::State,
+            data: vec![0x04],
+        }]);
+        let m4 = plist!({
+            "event": {
+                "_0": {
+                    "pairingData": {
+                        "_0": {
+                            "data": base64::engine::general_purpose::STANDARD.encode(m4_tlv),
+                            "kind": "verifyManualPairing",
+                            "startNewSession": false
+                        }
+                    }
+                }
+            }
+        });
+        sock.send_plain(m4, 1).await.unwrap();
+        true
+    }
+
+    #[tokio::test]
+    async fn validate_pairing_accepts_valid_m2_and_rejects_impersonation() {
+        let server_sk = SigningKey::generate(&mut rand::rng());
+        let server_vk = VerifyingKey::from(&server_sk);
+        let server_id = "11111111-2222-4333-8444-555555555555";
+
+        // 1. Valid M2 succeeds
+        let (c, s) = duplex(8192);
+        let srv = tokio::spawn(run_mock_pv_server(
+            s,
+            server_sk.clone(),
+            server_id.into(),
+            false,
+            false,
+            true,
+        ));
+        let mut rpf = RpPairingFile::generate("test-host");
+        rpf.peer_public_key = Some(server_vk);
+        rpf.peer_identifier = Some(server_id.into());
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        client
+            .validate_pairing(&mut rpf)
+            .await
+            .expect("valid M2 should pass");
+        assert!(srv.await.unwrap());
+
+        // 2. Tampered M2 signature fails BEFORE M3
+        let (c, s) = duplex(8192);
+        let srv = tokio::spawn(run_mock_pv_server(
+            s,
+            server_sk.clone(),
+            server_id.into(),
+            true,
+            false,
+            false,
+        ));
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client.validate_pairing(&mut rpf).await.unwrap_err();
+        drop(client);
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
+        assert!(srv.await.unwrap(), "client must not send M3 on bad M2 sig");
+
+        // 3. Wrong peer identifier fails BEFORE M3
+        let (c, s) = duplex(8192);
+        let srv = tokio::spawn(run_mock_pv_server(
+            s,
+            server_sk.clone(),
+            "WRONG-PEER-ID".into(),
+            false,
+            false,
+            false,
+        ));
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client.validate_pairing(&mut rpf).await.unwrap_err();
+        drop(client);
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
+        assert!(
+            srv.await.unwrap(),
+            "client must not send M3 on wrong peer id"
+        );
+
+        // 4. Missing M2 EncryptedData fails BEFORE M3
+        let (c, s) = duplex(8192);
+        let srv = tokio::spawn(run_mock_pv_server(
+            s,
+            server_sk.clone(),
+            server_id.into(),
+            false,
+            true,
+            false,
+        ));
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client.validate_pairing(&mut rpf).await.unwrap_err();
+        drop(client);
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
+        assert!(srv.await.unwrap());
+
+        // 5. Legacy unpinned RpPairingFile is rejected immediately
+        let (c, _s) = duplex(8192);
+        let mut legacy = RpPairingFile::generate("test-host");
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client.validate_pairing(&mut legacy).await.unwrap_err();
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
     }
 }

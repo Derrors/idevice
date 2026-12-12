@@ -25,13 +25,23 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
     stream: S,
     encryption_key: &[u8],
 ) -> Result<CdTunnel<super::tls_psk::TlsPskStream<S>>, IdeviceError> {
+    connect_tls_psk_tunnel_native_with_mtu(stream, encryption_key, DEFAULT_MTU).await
+}
+
+/// Same as [`connect_tls_psk_tunnel_native`], allowing the caller to request a
+/// specific IPv6 tunnel MTU (e.g. `1280` over Wi-Fi / WAN links).
+pub async fn connect_tls_psk_tunnel_native_with_mtu<S: ReadWrite>(
+    stream: S,
+    encryption_key: &[u8],
+    requested_mtu: u16,
+) -> Result<CdTunnel<super::tls_psk::TlsPskStream<S>>, IdeviceError> {
     let mut tls_stream = super::tls_psk::tls_psk_handshake(stream, encryption_key).await?;
     debug!("Native TLS-PSK handshake complete");
 
     // CDTunnel handshake over TLS using the record-level API
     let request = serde_json::json!({
         "type": "clientHandshakeRequest",
-        "mtu": DEFAULT_MTU
+        "mtu": requested_mtu
     });
     let body = serde_json::to_vec(&request)?;
 
@@ -59,7 +69,15 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
         response_data[CDTUNNEL_MAGIC.len() + 1],
     ]) as usize;
     let body_start = CDTUNNEL_MAGIC.len() + 2;
-    let response_body = &response_data[body_start..body_start + body_len];
+    let body_end = body_start.checked_add(body_len).ok_or_else(|| {
+        IdeviceError::UnexpectedResponse("CDTunnel handshake response length overflow".into())
+    })?;
+    if body_end > response_data.len() {
+        return Err(IdeviceError::UnexpectedResponse(
+            "CDTunnel handshake response truncated".into(),
+        ));
+    }
+    let response_body = &response_data[body_start..body_end];
 
     let response: serde_json::Value = serde_json::from_slice(response_body)
         .map_err(|e| IdeviceError::InternalError(e.to_string()))?;
@@ -84,7 +102,13 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
     let mtu = client_params
         .get("mtu")
         .and_then(|m| m.as_u64())
-        .unwrap_or(1500) as u16;
+        .unwrap_or(1500)
+        .min(u64::from(requested_mtu)) as u16;
+    if mtu < 1280 {
+        return Err(IdeviceError::UnexpectedResponse(
+            "invalid IPv6 tunnel MTU".into(),
+        ));
+    }
 
     let server_address = response
         .get("serverAddress")
