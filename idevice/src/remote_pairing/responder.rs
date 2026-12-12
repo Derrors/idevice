@@ -383,7 +383,12 @@ impl<R: super::RpPairingSocketProvider> PairableHost<R> {
 
         let device_tlv = tlv::deserialize_tlv8(&plaintext)?;
         debug!("Decrypted device identity TLV: {device_tlv:#?}");
-        let peer_device = peer_device::parse_peer_device_from_tlv(&device_tlv)?;
+        let verified = peer_device::verify_pair_setup_peer_identity(
+            &device_tlv,
+            &session_key,
+            b"Pair-Setup-Controller-Sign-Salt",
+            b"Pair-Setup-Controller-Sign-Info",
+        )?;
 
         // m6
         debug!("Sending pair-setup M6 (our identity)");
@@ -405,13 +410,16 @@ impl<R: super::RpPairingSocketProvider> PairableHost<R> {
         });
         self.send_pairing_tlv(&m6).await?;
 
-        // Store the device's altIRK so we can validate its future
-        // `_remotepairing._tcp` advertisements.
-        pairing_file.alt_irk = Some(peer_device.alt_irk.clone());
+        // Store the device's altIRK and pinned long-term Ed25519 identity so we can
+        // both match its `_remotepairing._tcp` advertisements and mutually authenticate
+        // it during future Pair-Verify M2 handshakes.
+        pairing_file.alt_irk = Some(verified.peer_device.alt_irk.clone());
+        pairing_file.peer_public_key = Some(verified.peer_public_key);
+        pairing_file.peer_identifier = Some(verified.peer_identifier);
         self.encryption_key = session_key;
-        self.paired_peer_device = Some(peer_device.clone());
+        self.paired_peer_device = Some(verified.peer_device.clone());
 
-        Ok(peer_device)
+        Ok(verified.peer_device)
     }
 
     /// Builds the (plaintext) accessory identity TLV sent in M6: our identifier,

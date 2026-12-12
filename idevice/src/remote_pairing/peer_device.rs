@@ -1,7 +1,11 @@
 use std::hash::Hasher;
 
 use base64::Engine;
+use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+use hkdf::Hkdf;
+use sha2::Sha512;
 use siphasher::sip::SipHasher;
+use tracing::warn;
 
 use crate::IdeviceError;
 
@@ -112,6 +116,76 @@ fn parse_info_dictionary_from_tlv(
     Ok(info_dict.to_owned())
 }
 
+pub(super) struct VerifiedPeerIdentity {
+    pub peer_device: PeerDevice,
+    pub peer_identifier: String,
+    pub peer_public_key: VerifyingKey,
+}
+
+/// Verifies the peer's long-term Ed25519 identity signature inside a decrypted
+/// Pair-Setup M5 (controller) or M6 (accessory) TLV payload and extracts both
+/// the verified identity and the OPACK [`PeerDevice`] metadata.
+pub(super) fn verify_pair_setup_peer_identity(
+    entries: &[tlv::TLV8Entry],
+    session_key: &[u8],
+    sign_salt: &[u8],
+    sign_info: &[u8],
+) -> Result<VerifiedPeerIdentity, IdeviceError> {
+    if tlv::contains_component(entries, tlv::PairingDataComponentType::ErrorResponse) {
+        return Err(IdeviceError::UnexpectedResponse(
+            "TLV error response in pair record save".into(),
+        ));
+    }
+
+    let id_bytes = tlv::collect_component_data(entries, tlv::PairingDataComponentType::Identifier);
+    if id_bytes.is_empty() {
+        warn!("Pair-Setup peer TLV missing Identifier");
+        return Err(IdeviceError::DeviceIdentityVerification);
+    }
+    let peer_identifier = String::from_utf8(id_bytes.clone()).map_err(|_| {
+        warn!("Pair-Setup peer TLV Identifier is not valid UTF-8");
+        IdeviceError::DeviceIdentityVerification
+    })?;
+
+    let pk_bytes = tlv::collect_component_data(entries, tlv::PairingDataComponentType::PublicKey);
+    let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+        warn!("Pair-Setup peer TLV missing or invalid 32-byte Ed25519 PublicKey");
+        IdeviceError::DeviceIdentityVerification
+    })?;
+    let peer_public_key = VerifyingKey::from_bytes(&pk_arr).map_err(|_| {
+        warn!("Pair-Setup peer TLV PublicKey is not a valid Ed25519 key");
+        IdeviceError::DeviceIdentityVerification
+    })?;
+
+    let sig_bytes = tlv::collect_component_data(entries, tlv::PairingDataComponentType::Signature);
+    let signature = Signature::from_slice(&sig_bytes).map_err(|_| {
+        warn!("Pair-Setup peer TLV missing or invalid 64-byte Ed25519 Signature");
+        IdeviceError::DeviceIdentityVerification
+    })?;
+
+    let mut peer_x = [0u8; 32];
+    Hkdf::<Sha512>::new(Some(sign_salt), session_key)
+        .expand(sign_info, &mut peer_x)
+        .map_err(|_| IdeviceError::DeviceIdentityVerification)?;
+
+    let mut signbuf = Vec::with_capacity(32 + id_bytes.len() + 32);
+    signbuf.extend_from_slice(&peer_x);
+    signbuf.extend_from_slice(&id_bytes);
+    signbuf.extend_from_slice(&pk_arr);
+
+    peer_public_key.verify(&signbuf, &signature).map_err(|_| {
+        warn!("Pair-Setup peer Ed25519 signature verification failed");
+        IdeviceError::DeviceIdentityVerification
+    })?;
+
+    let peer_device = parse_peer_device_from_tlv(entries)?;
+    Ok(VerifiedPeerIdentity {
+        peer_device,
+        peer_identifier,
+        peer_public_key,
+    })
+}
+
 pub(super) fn parse_peer_device_from_tlv(
     entries: &[tlv::TLV8Entry],
 ) -> Result<PeerDevice, IdeviceError> {
@@ -210,5 +284,60 @@ mod tests {
             service_identifier,
             auth_tag
         ));
+    }
+
+    #[test]
+    fn verify_pair_setup_peer_identity_accepts_valid_and_rejects_tampered_signature() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let sk = SigningKey::generate(&mut rand::rng());
+        let vk = VerifyingKey::from(&sk);
+        let session_key = [0x42u8; 32];
+        let peer_id = "11111111-2222-4333-8444-555555555555";
+        let salt = b"Pair-Setup-Accessory-Sign-Salt";
+        let info = b"Pair-Setup-Accessory-Sign-Info";
+
+        let mut x = [0u8; 32];
+        Hkdf::<Sha512>::new(Some(salt), &session_key)
+            .expand(info, &mut x)
+            .unwrap();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&x);
+        msg.extend_from_slice(peer_id.as_bytes());
+        msg.extend_from_slice(vk.as_bytes());
+        let sig = sk.sign(&msg);
+
+        let info_blob =
+            opack::plist_to_opack(&plist::Value::Dictionary(sample_peer_device_dictionary()));
+        let mut entries = vec![
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Identifier,
+                data: peer_id.as_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::PublicKey,
+                data: vk.to_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Signature,
+                data: sig.to_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Info,
+                data: info_blob,
+            },
+        ];
+
+        let verified = verify_pair_setup_peer_identity(&entries, &session_key, salt, info)
+            .expect("valid signature must pass");
+        assert_eq!(verified.peer_identifier, peer_id);
+        assert_eq!(verified.peer_public_key, vk);
+
+        // Tamper 1 bit in signature -> must reject with DeviceIdentityVerification
+        entries[2].data[0] ^= 0x01;
+        let err = verify_pair_setup_peer_identity(&entries, &session_key, salt, info)
+            .err()
+            .expect("tampered sig must fail");
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
     }
 }
