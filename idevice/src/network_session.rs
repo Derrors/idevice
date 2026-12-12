@@ -228,7 +228,36 @@ mod io {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
+            #[cfg(target_os = "linux")]
+            {
+                // iOS wireless sockets (CoreDeviceProxy and lockdownd) leave Nagle enabled
+                // and split small replies across multiple TLS records (e.g. an inner pure
+                // ACK followed by a 4-byte plist length prefix, or the 4-byte prefix
+                // followed by the XML body). Once Linux enters ping-pong delayed-ACK mode
+                // (tcpi_ato = 40 ms), each small request-response stalls ~40 ms waiting for
+                // Linux to ACK the first record before iOS releases the second.
+                //
+                // TCP_QUICKACK is one-shot on Linux (the kernel clears it as TCP continues
+                // running), so re-arm it after each non-empty read. See iphone-control's
+                // docs/dev/remote-pairing-research.md section 5.7 for measurements.
+                //
+                // macOS is untested (no TCP_QUICKACK; different delayed-ACK heuristics) and
+                // may need a different mitigation.
+                let before = buf.filled().len();
+                let res = Pin::new(&mut self.stream).poll_read(cx, buf);
+                if matches!(res, Poll::Ready(Ok(())))
+                    && buf.filled().len() > before
+                    && let Err(err) = socket2::SockRef::from(&self.stream).set_tcp_quickack(true)
+                {
+                    tracing::trace!("failed to re-arm TCP_QUICKACK on wireless socket: {err}");
+                }
+                res
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                Pin::new(&mut self.stream).poll_read(cx, buf)
+            }
         }
     }
 
@@ -293,5 +322,70 @@ mod tests {
         session.set_retry_backoff(Duration::ZERO);
         session.defer_retry();
         assert!(!session.is_retry_deferred());
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "usbmuxd", feature = "tcp")))]
+    #[tokio::test]
+    async fn tracked_socket_rearms_tcp_quickack_after_non_empty_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = client_res.unwrap();
+        let (mut server, _) = server_res.unwrap();
+
+        let std_stream = client.into_std().unwrap();
+        let shutdown_handle = Arc::new(std_stream.try_clone().unwrap());
+        let stream = tokio::net::TcpStream::from_std(std_stream).unwrap();
+        let mut tracked = io::TrackedSocket {
+            stream,
+            _shutdown_handle: shutdown_handle,
+        };
+
+        // Put the socket into Linux ping-pong (delayed-ACK) mode and verify the
+        // packet arriving alone does not re-enable quickack before poll_read runs.
+        socket2::SockRef::from(&tracked.stream)
+            .set_tcp_quickack(false)
+            .unwrap();
+        assert!(
+            !socket2::SockRef::from(&tracked.stream)
+                .tcp_quickack()
+                .unwrap()
+        );
+
+        server.write_all(b"hello").await.unwrap();
+        tracked.stream.readable().await.unwrap();
+        assert!(
+            !socket2::SockRef::from(&tracked.stream)
+                .tcp_quickack()
+                .unwrap()
+        );
+
+        let mut buf = [0u8; 16];
+        let n = tracked.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert!(
+            socket2::SockRef::from(&tracked.stream)
+                .tcp_quickack()
+                .unwrap(),
+            "TrackedSocket::poll_read must re-arm TCP_QUICKACK after a non-empty read"
+        );
+
+        // An EOF (0-byte) read must succeed cleanly without re-arming TCP_QUICKACK.
+        socket2::SockRef::from(&tracked.stream)
+            .set_tcp_quickack(false)
+            .unwrap();
+        drop(server);
+        let n = tracked.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            !socket2::SockRef::from(&tracked.stream)
+                .tcp_quickack()
+                .unwrap(),
+            "TrackedSocket::poll_read should not re-arm TCP_QUICKACK on 0-byte EOF"
+        );
     }
 }
