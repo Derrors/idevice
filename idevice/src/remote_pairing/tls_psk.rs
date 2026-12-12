@@ -268,8 +268,12 @@ fn decrypt_record(
         ));
     }
 
-    // RFC 5246 §6.2.3.2: validate padding length and all padding bytes + MAC
-    // in constant time without integer underflow.
+    // RFC 5246 §6.2.3.2: validate padding length without integer underflow,
+    // check every padding byte, and compare the MAC in constant time.
+    // Note: when `len_ok` is false the MAC is computed over an empty slice
+    // rather than full Lucky13-style dummy compression blocks; this client
+    // closes the connection on any decryption failure, so there is no
+    // reusable padding oracle across records.
     let pad_value = *decrypted.last().unwrap();
     let pad_len = (pad_value as usize) + 1;
     let mac_len = keys.suite.mac_key_len();
@@ -394,7 +398,7 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // 2. Read ServerHello, optional ServerKeyExchange (PSK hint), ServerHelloDone
     loop {
         let (ct, payload) = read_record(&mut stream).await?;
-        if ct == 21 {
+        if ct == CT_ALERT {
             // TLS Alert
             let level = payload.first().copied().unwrap_or(0);
             let desc = payload.get(1).copied().unwrap_or(0);
@@ -552,6 +556,7 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
         pending_record: Vec::new(),
         pending_record_total: 0,
         write_buf: Vec::new(),
+        read_closed: false,
     })
 }
 
@@ -569,6 +574,8 @@ pub struct TlsPskStream<S> {
     pending_record_total: usize,
     /// Partial outbound TLS record waiting to be flushed
     write_buf: Vec<u8>,
+    /// Whether the peer has signaled EOF (e.g. via TLS `close_notify`)
+    read_closed: bool,
 }
 
 impl<S> std::fmt::Debug for TlsPskStream<S> {
@@ -576,6 +583,7 @@ impl<S> std::fmt::Debug for TlsPskStream<S> {
         f.debug_struct("TlsPskStream")
             .field("write_seq", &self.write_seq)
             .field("read_seq", &self.read_seq)
+            .field("read_closed", &self.read_closed)
             .finish()
     }
 }
@@ -594,23 +602,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsPskStream<S> {
         Ok(())
     }
 
-    /// Read and decrypt application data.
+    /// Read and decrypt a single application-data record.
+    ///
+    /// Returns an empty `Vec` on a clean `close_notify` EOF (and on subsequent
+    /// calls once closed), and an error on any other TLS alert or unexpected
+    /// record type.
     pub async fn read_app_data(&mut self) -> Result<Vec<u8>, IdeviceError> {
-        let (ct, payload) = read_record(&mut self.inner).await?;
-        if ct != CT_APPLICATION_DATA {
-            return Err(IdeviceError::InternalError(format!(
-                "Expected application data, got ct={ct}"
-            )));
+        if self.read_closed {
+            return Ok(Vec::new());
         }
-        let plaintext = decrypt_record(
-            &self.keys,
-            true,
-            self.read_seq,
-            CT_APPLICATION_DATA,
-            &payload,
-        )?;
-        self.read_seq += 1;
-        Ok(plaintext)
+        loop {
+            let (ct, payload) = read_record(&mut self.inner).await?;
+            let plaintext = decrypt_record(&self.keys, true, self.read_seq, ct, &payload)?;
+            self.read_seq += 1;
+            if ct == CT_ALERT {
+                let level = plaintext.first().copied().unwrap_or(0);
+                let desc = plaintext.get(1).copied().unwrap_or(0);
+                if desc == 0 {
+                    self.read_closed = true;
+                    return Ok(Vec::new());
+                }
+                return Err(IdeviceError::InternalError(format!(
+                    "TLS alert: level={level} desc={desc}"
+                )));
+            }
+            if ct != CT_APPLICATION_DATA {
+                return Err(IdeviceError::InternalError(format!(
+                    "Expected application data, got ct={ct}"
+                )));
+            }
+            if !plaintext.is_empty() {
+                return Ok(plaintext);
+            }
+        }
     }
 }
 
@@ -628,6 +652,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncRead for TlsPskStream
             let n = buf.remaining().min(this.read_buf.len());
             buf.put_slice(&this.read_buf[..n]);
             this.read_buf.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+
+        // 1b. Once closed (e.g. after close_notify), keep returning EOF without
+        // polling the underlying stream again.
+        if this.read_closed {
             return Poll::Ready(Ok(()));
         }
 
@@ -665,6 +695,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncRead for TlsPskStream
                             let desc = plaintext.get(1).copied().unwrap_or(0);
                             if desc == 0 {
                                 // close_notify -> clean EOF
+                                this.read_closed = true;
                                 return Poll::Ready(Ok(()));
                             }
                             return Poll::Ready(Err(std::io::Error::new(
@@ -710,6 +741,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncRead for TlsPskStream
                 Poll::Ready(Ok(())) => {
                     let n = tmp_buf.filled().len();
                     if n == 0 {
+                        this.read_closed = true;
                         return Poll::Ready(Ok(())); // EOF
                     }
                     this.pending_record.extend_from_slice(&tmp[..n]);
@@ -932,6 +964,7 @@ mod tests {
             pending_record: Vec::new(),
             pending_record_total: 0,
             write_buf: Vec::new(),
+            read_closed: false,
         };
 
         tls.write_all(b"once-only-payload").await.unwrap();
@@ -967,6 +1000,11 @@ mod tests {
 
         let (mut s, c) = duplex(1024);
         s.write_all(&alert_rec).await.unwrap();
+        // Queue trailing garbage after close_notify to prove subsequent reads do
+        // not touch the underlying stream once EOF is latched.
+        s.write_all(&[CT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff])
+            .await
+            .unwrap();
 
         let mut tls = TlsPskStream {
             inner: c,
@@ -977,10 +1015,13 @@ mod tests {
             pending_record: Vec::new(),
             pending_record_total: 0,
             write_buf: Vec::new(),
+            read_closed: false,
         };
         let mut buf = [0u8; 32];
         let n = tls.read(&mut buf).await.unwrap();
         assert_eq!(n, 0, "close_notify must produce clean EOF");
+        let n2 = tls.read(&mut buf).await.unwrap();
+        assert_eq!(n2, 0, "subsequent reads after close_notify must stay EOF");
 
         // Oversized record header (> TLS_MAX_CIPHERTEXT) must error immediately
         let (mut s2, c2) = duplex(64);
@@ -996,9 +1037,68 @@ mod tests {
             pending_record: Vec::new(),
             pending_record_total: 0,
             write_buf: Vec::new(),
+            read_closed: false,
         };
         let err = tls2.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn read_app_data_handles_close_notify_and_alerts_consistently() {
+        let mut server_keys = test_keys(CipherSuite::Aes256CbcSha384);
+        std::mem::swap(
+            &mut server_keys.client_mac_key,
+            &mut server_keys.server_mac_key,
+        );
+        std::mem::swap(
+            &mut server_keys.client_write_key,
+            &mut server_keys.server_write_key,
+        );
+
+        // 1. Encrypted close_notify -> empty Vec + latches read_closed
+        let enc_close = encrypt_record(&server_keys, 1, CT_ALERT, &[1, 0]);
+        let (mut s, c) = duplex(1024);
+        s.write_all(&make_record(CT_ALERT, &enc_close))
+            .await
+            .unwrap();
+        s.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x00]).await.unwrap();
+
+        let mut tls = TlsPskStream {
+            inner: c,
+            keys: test_keys(CipherSuite::Aes256CbcSha384),
+            write_seq: 1,
+            read_seq: 1,
+            read_buf: Vec::new(),
+            pending_record: Vec::new(),
+            pending_record_total: 0,
+            write_buf: Vec::new(),
+            read_closed: false,
+        };
+        assert!(tls.read_app_data().await.unwrap().is_empty());
+        assert!(tls.read_app_data().await.unwrap().is_empty());
+
+        // 2. Non-close_notify encrypted alert -> error
+        let enc_fatal = encrypt_record(&server_keys, 1, CT_ALERT, &[2, 40]);
+        let (mut s2, c2) = duplex(1024);
+        s2.write_all(&make_record(CT_ALERT, &enc_fatal))
+            .await
+            .unwrap();
+        let mut tls2 = TlsPskStream {
+            inner: c2,
+            keys: test_keys(CipherSuite::Aes256CbcSha384),
+            write_seq: 1,
+            read_seq: 1,
+            read_buf: Vec::new(),
+            pending_record: Vec::new(),
+            pending_record_total: 0,
+            write_buf: Vec::new(),
+            read_closed: false,
+        };
+        let err = tls2.read_app_data().await.unwrap_err();
+        assert!(
+            matches!(err, IdeviceError::InternalError(ref msg) if msg.contains("TLS alert")),
+            "expected TLS alert error, got {err:?}"
+        );
     }
 
     #[tokio::test]

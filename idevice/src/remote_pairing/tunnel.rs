@@ -30,11 +30,18 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
 
 /// Same as [`connect_tls_psk_tunnel_native`], allowing the caller to request a
 /// specific IPv6 tunnel MTU (e.g. `1280` over Wi-Fi / WAN links).
+///
+/// Rejects `requested_mtu < 1280` immediately before starting the TLS handshake.
 pub async fn connect_tls_psk_tunnel_native_with_mtu<S: ReadWrite>(
     stream: S,
     encryption_key: &[u8],
     requested_mtu: u16,
 ) -> Result<CdTunnel<super::tls_psk::TlsPskStream<S>>, IdeviceError> {
+    if requested_mtu < 1280 {
+        return Err(IdeviceError::UnexpectedResponse(
+            "invalid IPv6 tunnel MTU".into(),
+        ));
+    }
     let mut tls_stream = super::tls_psk::tls_psk_handshake(stream, encryption_key).await?;
     debug!("Native TLS-PSK handshake complete");
 
@@ -53,6 +60,8 @@ pub async fn connect_tls_psk_tunnel_native_with_mtu<S: ReadWrite>(
 
     debug!("Sent CDTunnel handshake request via TLS");
 
+    // Assumes the short CDTunnel JSON handshake response fits within a single
+    // TLS application-data record (RFC 5246 allows up to 16 KiB per record).
     let response_data = tls_stream.read_app_data().await?;
     if response_data.len() < CDTUNNEL_MAGIC.len() + 2 {
         return Err(IdeviceError::UnexpectedResponse(
@@ -207,4 +216,24 @@ pub async fn connect_tls_psk_tunnel<S: ReadWrite>(
     debug!("TLS-PSK handshake complete");
 
     CdTunnel::handshake(tls_stream).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_requested_mtu_below_ipv6_minimum_before_handshake() {
+        // Peer is dropped immediately: if validation ran after the handshake we
+        // would observe an I/O / EOF error instead of the upfront MTU error.
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let err = connect_tls_psk_tunnel_native_with_mtu(client, &[0u8; 32], 1279)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IdeviceError::UnexpectedResponse(ref msg) if msg.contains("MTU")),
+            "expected upfront MTU error, got {err:?}"
+        );
+    }
 }

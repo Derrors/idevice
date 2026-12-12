@@ -112,8 +112,22 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         &self.encryption_key
     }
 
-    /// Performs the RPPairing handshake, then pair-verify, falling back to a full
-    /// pair-setup if verification fails.
+    /// Performs the RPPairing handshake and authenticates the session.
+    ///
+    /// - When `pairing_file` already pins both `peer_public_key` and
+    ///   `peer_identifier`, this runs `handshake(true)` followed by mutual-auth
+    ///   [`Self::validate_pairing`]. It **never** automatically falls back to
+    ///   [`Self::pair`] when verification fails (including `PairVerifyFailed`
+    ///   from a peer `ErrorResponse`), because an active attacker could trigger
+    ///   `ErrorResponse` + `awaitingUserConsent` (`000000`) to replace the
+    ///   pinned identity. Callers that intentionally want to re-pair must opt
+    ///   in explicitly.
+    /// - When `pairing_file` has neither `peer_public_key` nor `peer_identifier`
+    ///   set (a fresh or legacy unpinned pairing file), this sends
+    ///   `handshake(false)` and runs [`Self::pair`] (TOFU initial pairing or
+    ///   legacy migration).
+    /// - When only one of `peer_public_key` or `peer_identifier` is set, the
+    ///   file is rejected with [`IdeviceError::DeviceIdentityVerification`].
     ///
     /// Both halves work against either of the services tvOS advertises. A
     /// successful return does not mean the connection can carry a tunnel, though:
@@ -127,21 +141,27 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     where
         Fut: std::future::Future<Output = String>,
     {
-        if pairing_file.peer_public_key.is_none() || pairing_file.peer_identifier.is_none() {
-            // Fresh (or legacy unpinned) pairing file: request direct pair-setup
-            // without asking the peer to expect pair-verify first.
-            self.handshake(false).await?;
-            return self.pair(pairing_file, pin_callback).await;
-        }
-
-        self.handshake(true).await?;
-
-        match self.validate_pairing(pairing_file).await {
-            Ok(()) => Ok(()),
-            Err(IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed)) => {
+        match (
+            pairing_file.peer_public_key.is_some(),
+            pairing_file.peer_identifier.is_some(),
+        ) {
+            (false, false) => {
+                // Fresh (or legacy unpinned) pairing file: request direct pair-setup
+                // without asking the peer to expect pair-verify first.
+                self.handshake(false).await?;
                 self.pair(pairing_file, pin_callback).await
             }
-            Err(e) => Err(e),
+            (true, true) => {
+                // Pinned pairing file: authenticate mutually via Pair-Verify only.
+                // Never auto-fallback to Pair-Setup on PairVerifyFailed; callers must
+                // opt in explicitly to re-pairing.
+                self.handshake(true).await?;
+                self.validate_pairing(pairing_file).await
+            }
+            (true, false) | (false, true) => {
+                warn!("RpPairingFile has partial peer identity pin; refusing to connect");
+                Err(IdeviceError::DeviceIdentityVerification)
+            }
         }
     }
 
@@ -154,6 +174,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             ))
     }
 
+    /// Mutually authenticates a previously paired device via HAP Pair-Verify.
+    ///
+    /// Requires both `peer_public_key` and `peer_identifier` to be pinned on
+    /// `pairing_file`; legacy unpinned or partially pinned files are rejected
+    /// with [`IdeviceError::DeviceIdentityVerification`].
     pub async fn validate_pairing(
         &mut self,
         pairing_file: &mut RpPairingFile,
@@ -221,6 +246,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                 })?;
         let device_public_key = x25519_dalek::PublicKey::from(peer_pub_bytes);
         let shared_secret = x_private_key.diffie_hellman(&device_public_key);
+        if !shared_secret.was_contributory() {
+            warn!("Pair-Verify X25519 shared secret is non-contributory");
+            return Err(IdeviceError::DeviceIdentityVerification);
+        }
 
         // Derive encryption key with HKDF-SHA512
         let hk =
@@ -440,7 +469,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     {
         let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
         let key = self.init_srp_context(&salt, &public_key, &pin).await?;
-        let tlv = self.save_pair_record_on_peer(pairing_file, &key).await?;
+
+        // Mutate a clone so any failure during M5/M6 leaves the caller's
+        // RpPairingFile (host keys and any existing pinned identity) untouched.
+        let mut candidate = pairing_file.clone();
+        let tlv = self.save_pair_record_on_peer(&mut candidate, &key).await?;
         let verified = peer_device::verify_pair_setup_peer_identity(
             &tlv,
             &key,
@@ -448,14 +481,15 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             b"Pair-Setup-Accessory-Sign-Info",
         )?;
 
+        candidate.alt_irk = Some(verified.peer_device.alt_irk.clone());
+        candidate.peer_public_key = Some(verified.peer_public_key);
+        candidate.peer_identifier = Some(verified.peer_identifier);
+
         self.encryption_key = key;
         let (cc, sc) = Self::derive_main_ciphers(&self.encryption_key);
         self.client_cipher = cc;
         self.server_cipher = sc;
-
-        pairing_file.alt_irk = Some(verified.peer_device.alt_irk.clone());
-        pairing_file.peer_public_key = Some(verified.peer_public_key);
-        pairing_file.peer_identifier = Some(verified.peer_identifier);
+        *pairing_file = candidate;
         self.paired_peer_device = Some(verified.peer_device);
 
         Ok(())
@@ -1231,5 +1265,423 @@ mod tests {
         let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
         let err = client.validate_pairing(&mut legacy).await.unwrap_err();
         assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
+    }
+
+    fn pairing_event_plist(kind: &str, entries: &[tlv::TLV8Entry]) -> plist::Value {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(tlv::serialize_tlv8(entries));
+        plist!({
+            "event": {
+                "_0": {
+                    "pairingData": {
+                        "_0": {
+                            "data": encoded,
+                            "kind": kind,
+                            "startNewSession": false
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn extract_pairing_tlv(msg: &plist::Value) -> Vec<tlv::TLV8Entry> {
+        let b64 = msg
+            .get_by("event")
+            .and_then(|v| v.get_by("_0"))
+            .and_then(|v| v.get_by("pairingData"))
+            .and_then(|v| v.get_by("_0"))
+            .and_then(|v| v.get_by("data"))
+            .and_then(|v| v.as_string())
+            .expect("pairingData.data");
+        tlv::deserialize_tlv8(
+            &base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Drives a full `awaitingUserConsent` ("000000") Pair-Setup M1–M6 exchange as a
+    /// mock peer, signing M6 with `peer_sk` / `peer_id` (optionally tampering the sig).
+    async fn run_mock_srp_pair_server(
+        sock: &mut RpPairingSocket<tokio::io::DuplexStream>,
+        seq: &mut usize,
+        peer_sk: &SigningKey,
+        peer_id: &str,
+        tamper_m6_sig: bool,
+    ) {
+        let _m1 = sock.recv_plain().await.unwrap();
+        complete_mock_srp_pair_after_m1(sock, seq, peer_sk, peer_id, tamper_m6_sig).await;
+    }
+
+    async fn complete_mock_srp_pair_after_m1(
+        sock: &mut RpPairingSocket<tokio::io::DuplexStream>,
+        seq: &mut usize,
+        peer_sk: &SigningKey,
+        peer_id: &str,
+        tamper_m6_sig: bool,
+    ) {
+        use idevice_srp::server::SrpServer;
+
+        // Send awaitingUserConsent -> client sets PIN to "000000" and awaits M2
+        sock.send_plain(
+            plist!({
+                "event": {
+                    "_0": {
+                        "awaitingUserConsent": {}
+                    }
+                }
+            }),
+            *seq,
+        )
+        .await
+        .unwrap();
+        *seq += 1;
+
+        let srp_client = SrpClient::<Sha512>::new(&G_3072);
+        let srp_server = SrpServer::<Sha512>::new(&G_3072);
+        let mut salt = [0u8; 16];
+        rand::rng().fill_bytes(&mut salt);
+        let verifier = srp_client.compute_verifier(b"Pair-Setup", b"000000", &salt);
+        let (b_priv, b_pub) = loop {
+            let mut b = [0u8; 32];
+            rand::rng().fill_bytes(&mut b);
+            let b_pub = srp_server.compute_public_ephemeral(&b, &verifier);
+            if b_pub.len() == 384 {
+                break (b, b_pub);
+            }
+        };
+
+        let mut m2_entries = vec![
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::State,
+                data: vec![0x02],
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Salt,
+                data: salt.to_vec(),
+            },
+        ];
+        for chunk in b_pub.chunks(255) {
+            m2_entries.push(tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::PublicKey,
+                data: chunk.to_vec(),
+            });
+        }
+        sock.send_plain(pairing_event_plist("setupManualPairing", &m2_entries), *seq)
+            .await
+            .unwrap();
+        *seq += 1;
+
+        // M3 from client
+        let m3_msg = sock.recv_plain().await.unwrap();
+        let m3 = extract_pairing_tlv(&m3_msg);
+        let a_pub = tlv::collect_component_data(&m3, tlv::PairingDataComponentType::PublicKey);
+        let client_proof = tlv::collect_component_data(&m3, tlv::PairingDataComponentType::Proof);
+        let srv_verifier = srp_server
+            .process_reply(&b_priv, &verifier, &a_pub, b"Pair-Setup", &salt)
+            .unwrap();
+        srv_verifier.verify_client(&client_proof).unwrap();
+        let session_key = srv_verifier.key().to_vec();
+
+        // M4 server proof
+        sock.send_plain(
+            pairing_event_plist(
+                "setupManualPairing",
+                &[
+                    tlv::TLV8Entry {
+                        tlv_type: tlv::PairingDataComponentType::State,
+                        data: vec![0x04],
+                    },
+                    tlv::TLV8Entry {
+                        tlv_type: tlv::PairingDataComponentType::Proof,
+                        data: srv_verifier.proof().to_vec(),
+                    },
+                ],
+            ),
+            *seq,
+        )
+        .await
+        .unwrap();
+        *seq += 1;
+
+        // M5 from client
+        let _m5_msg = sock.recv_plain().await.unwrap();
+
+        // Build M6 signed by peer_sk
+        let mut setup_key = [0u8; 32];
+        Hkdf::<Sha512>::new(Some(b"Pair-Setup-Encrypt-Salt"), &session_key)
+            .expand(b"Pair-Setup-Encrypt-Info", &mut setup_key)
+            .unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&setup_key));
+
+        let mut acc_x = [0u8; 32];
+        Hkdf::<Sha512>::new(Some(b"Pair-Setup-Accessory-Sign-Salt"), &session_key)
+            .expand(b"Pair-Setup-Accessory-Sign-Info", &mut acc_x)
+            .unwrap();
+        let peer_vk = VerifyingKey::from(peer_sk);
+        let mut signbuf = Vec::new();
+        signbuf.extend_from_slice(&acc_x);
+        signbuf.extend_from_slice(peer_id.as_bytes());
+        signbuf.extend_from_slice(peer_vk.as_bytes());
+        let mut sig = peer_sk.sign(&signbuf).to_bytes();
+        if tamper_m6_sig {
+            sig[0] ^= 0x80;
+        }
+
+        let info = opack::plist_to_opack(&plist!({
+            "altIRK": vec![0x42u8; 16],
+            "accountID": peer_id,
+            "remotepairing_udid": "00008130-00AA00AA00AA00AA",
+            "model": "iPhone16,2",
+            "name": "Mock iPhone",
+        }));
+        let m6_plain = tlv::serialize_tlv8(&[
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Identifier,
+                data: peer_id.as_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::PublicKey,
+                data: peer_vk.to_bytes().to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Signature,
+                data: sig.to_vec(),
+            },
+            tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::Info,
+                data: info,
+            },
+        ]);
+        let m6_cipher = cipher
+            .encrypt(
+                Nonce::from_slice(b"\x00\x00\x00\x00PS-Msg06"),
+                Payload {
+                    msg: &m6_plain,
+                    aad: b"",
+                },
+            )
+            .unwrap();
+
+        let mut m6_entries: Vec<tlv::TLV8Entry> = m6_cipher
+            .chunks(255)
+            .map(|chunk| tlv::TLV8Entry {
+                tlv_type: tlv::PairingDataComponentType::EncryptedData,
+                data: chunk.to_vec(),
+            })
+            .collect();
+        m6_entries.push(tlv::TLV8Entry {
+            tlv_type: tlv::PairingDataComponentType::State,
+            data: vec![0x06],
+        });
+        sock.send_plain(pairing_event_plist("setupManualPairing", &m6_entries), *seq)
+            .await
+            .unwrap();
+        *seq += 1;
+    }
+
+    #[tokio::test]
+    async fn connect_does_not_downgrade_pinned_file_on_m2_error_response() {
+        let legit_sk = SigningKey::generate(&mut rand::rng());
+        let legit_vk = VerifyingKey::from(&legit_sk);
+        let legit_id = "11111111-2222-4333-8444-555555555555";
+
+        let mut rpf = RpPairingFile::generate("test-host");
+        rpf.peer_public_key = Some(legit_vk);
+        rpf.peer_identifier = Some(legit_id.into());
+        rpf.alt_irk = Some(vec![0xaa; 16]);
+        let orig_priv = rpf.private_key_bytes();
+        let orig_pub = rpf.public_key_bytes();
+
+        let (c, s) = duplex(16384);
+        let attacker = tokio::spawn(async move {
+            let mut sock = RpPairingSocket::new_device(s);
+            let mut seq = 0;
+            // 1. Handshake
+            let _hs = sock.recv_plain().await.unwrap();
+            sock.send_plain(
+                plist!({
+                    "response": {
+                        "_1": {
+                            "handshake": {
+                                "_0": {}
+                            }
+                        }
+                    }
+                }),
+                seq,
+            )
+            .await
+            .unwrap();
+            seq += 1;
+
+            // 2. Receive Pair-Verify M1, respond with ErrorResponse to try forcing downgrade
+            let _m1 = sock.recv_plain().await.unwrap();
+            sock.send_plain(
+                pairing_event_plist(
+                    "verifyManualPairing",
+                    &[
+                        tlv::TLV8Entry {
+                            tlv_type: tlv::PairingDataComponentType::State,
+                            data: vec![0x02],
+                        },
+                        tlv::TLV8Entry {
+                            tlv_type: tlv::PairingDataComponentType::ErrorResponse,
+                            data: vec![0x02],
+                        },
+                    ],
+                ),
+                seq,
+            )
+            .await
+            .unwrap();
+            seq += 1;
+
+            // 3. Client sends pairVerifyFailed and MUST NOT fall back to setupManualPairing
+            let pv_failed = sock.recv_plain().await.unwrap();
+            assert!(
+                pv_failed
+                    .get_by("event")
+                    .and_then(|v| v.get_by("_0"))
+                    .and_then(|v| v.get_by("pairVerifyFailed"))
+                    .is_some(),
+                "expected pairVerifyFailed event"
+            );
+
+            // If a vulnerable client fell back to pair(), it sends setupManualPairing
+            // and the attacker completes awaitingUserConsent ("000000") + attacker M6.
+            if sock.recv_plain().await.is_ok() {
+                let attacker_sk = SigningKey::generate(&mut rand::rng());
+                complete_mock_srp_pair_after_m1(
+                    &mut sock,
+                    &mut seq,
+                    &attacker_sk,
+                    "99999999-8888-4777-8666-555555555555",
+                    false,
+                )
+                .await;
+                return true;
+            }
+            false
+        });
+
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client
+            .connect(&mut rpf, || async {
+                panic!("pin_callback must not run for a pinned pairing file")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            client.encryption_key(),
+            &[0u8; 32],
+            "encryption key must stay uncommitted on PairVerifyFailed"
+        );
+        drop(client);
+
+        assert!(matches!(
+            err,
+            IdeviceError::RemotePairing(RemotePairingError::PairVerifyFailed)
+        ));
+        assert!(
+            !attacker.await.unwrap(),
+            "pinned connect() must not fall back to pair() on M2 ErrorResponse"
+        );
+        assert_eq!(rpf.private_key_bytes(), orig_priv);
+        assert_eq!(rpf.public_key_bytes(), orig_pub);
+        assert_eq!(rpf.peer_public_key, Some(legit_vk));
+        assert_eq!(rpf.peer_identifier.as_deref(), Some(legit_id));
+        assert_eq!(rpf.alt_irk.as_deref(), Some(&[0xaa; 16][..]));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_half_pinned_pairing_file() {
+        let peer_sk = SigningKey::generate(&mut rand::rng());
+        let peer_vk = VerifyingKey::from(&peer_sk);
+
+        let (c1, _s1) = duplex(1024);
+        let mut only_key = RpPairingFile::generate("test-host");
+        only_key.peer_public_key = Some(peer_vk);
+        let mut client1 = RemotePairingClient::new(RpPairingSocket::new(c1), "test-host");
+        let err1 = client1
+            .connect(&mut only_key, || async { "000000".to_string() })
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, IdeviceError::DeviceIdentityVerification));
+
+        let (c2, _s2) = duplex(1024);
+        let mut only_id = RpPairingFile::generate("test-host");
+        only_id.peer_identifier = Some("11111111-2222-4333-8444-555555555555".into());
+        let mut client2 = RemotePairingClient::new(RpPairingSocket::new(c2), "test-host");
+        let err2 = client2
+            .connect(&mut only_id, || async { "000000".to_string() })
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, IdeviceError::DeviceIdentityVerification));
+    }
+
+    #[tokio::test]
+    async fn pair_failure_preserves_caller_pairing_file() {
+        let legit_sk = SigningKey::generate(&mut rand::rng());
+        let legit_vk = VerifyingKey::from(&legit_sk);
+        let legit_id = "11111111-2222-4333-8444-555555555555";
+
+        let attacker_sk = SigningKey::generate(&mut rand::rng());
+        let attacker_vk = VerifyingKey::from(&attacker_sk);
+        let attacker_id = "99999999-8888-4777-8666-555555555555";
+
+        // 1. Tampered M6 fails AFTER save_pair_record_on_peer() and leaves rpf intact
+        let mut rpf = RpPairingFile::generate("test-host");
+        rpf.peer_public_key = Some(legit_vk);
+        rpf.peer_identifier = Some(legit_id.into());
+        rpf.alt_irk = Some(vec![0xbb; 16]);
+        let orig_priv = rpf.private_key_bytes();
+        let orig_pub = rpf.public_key_bytes();
+
+        let (c, s) = duplex(16384);
+        let sk_clone = attacker_sk.clone();
+        let srv = tokio::spawn(async move {
+            let mut sock = RpPairingSocket::new_device(s);
+            let mut seq = 0;
+            run_mock_srp_pair_server(&mut sock, &mut seq, &sk_clone, attacker_id, true).await;
+        });
+
+        let mut client = RemotePairingClient::new(RpPairingSocket::new(c), "test-host");
+        let err = client
+            .pair(&mut rpf, || async { "000000".to_string() })
+            .await
+            .unwrap_err();
+        srv.await.unwrap();
+        assert!(matches!(err, IdeviceError::DeviceIdentityVerification));
+        assert_eq!(client.encryption_key(), &[0u8; 32]);
+        assert_eq!(rpf.private_key_bytes(), orig_priv);
+        assert_eq!(rpf.public_key_bytes(), orig_pub);
+        assert_eq!(rpf.peer_public_key, Some(legit_vk));
+        assert_eq!(rpf.peer_identifier.as_deref(), Some(legit_id));
+        assert_eq!(rpf.alt_irk.as_deref(), Some(&[0xbb; 16][..]));
+
+        // 2. Valid M6 succeeds end-to-end and commits the new peer pin + keys
+        let mut fresh = RpPairingFile::generate("test-host");
+        let fresh_orig_priv = fresh.private_key_bytes();
+        let (c2, s2) = duplex(16384);
+        let srv2 = tokio::spawn(async move {
+            let mut sock = RpPairingSocket::new_device(s2);
+            let mut seq = 0;
+            run_mock_srp_pair_server(&mut sock, &mut seq, &attacker_sk, attacker_id, false).await;
+        });
+
+        let mut client2 = RemotePairingClient::new(RpPairingSocket::new(c2), "test-host");
+        client2
+            .pair(&mut fresh, || async { "000000".to_string() })
+            .await
+            .expect("valid M6 should commit");
+        srv2.await.unwrap();
+        assert_ne!(fresh.private_key_bytes(), fresh_orig_priv);
+        assert_eq!(fresh.peer_public_key, Some(attacker_vk));
+        assert_eq!(fresh.peer_identifier.as_deref(), Some(attacker_id));
+        assert_eq!(fresh.alt_irk.as_deref(), Some(&[0x42; 16][..]));
+        assert_ne!(client2.encryption_key(), &[0u8; 32]);
     }
 }

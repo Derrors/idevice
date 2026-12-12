@@ -199,6 +199,13 @@ impl RpPairingFile {
             }
         };
 
+        if peer_public_key.is_some() != peer_identifier.is_some() {
+            return Err(IdeviceError::UnexpectedResponse(
+                "rppairing file must contain both peer_public_key and peer_identifier, or neither"
+                    .into(),
+            ));
+        }
+
         Ok(Self {
             e_private_key: private_key,
             e_public_key: public_key,
@@ -270,5 +277,27 @@ mod tests {
         dict.insert("peer_public_key".into(), plist::Value::Data(vec![1, 2, 3]));
         let bytes = plist_to_xml_bytes(&dict);
         assert!(RpPairingFile::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn rp_pairing_file_rejects_half_pinned_peer_identity() {
+        let peer_sk = SigningKey::generate(&mut rand::rng());
+        let peer_vk = VerifyingKey::from(&peer_sk);
+
+        // Legacy unpinned file (neither present) still parses for explicit TOFU migration.
+        let legacy = RpPairingFile::generate("test-host");
+        let parsed_legacy = RpPairingFile::from_bytes(&legacy.to_bytes()).expect("legacy parses");
+        assert!(parsed_legacy.peer_public_key.is_none());
+        assert!(parsed_legacy.peer_identifier.is_none());
+
+        // Only peer_public_key present -> rejected
+        let mut only_key = RpPairingFile::generate("test-host");
+        only_key.peer_public_key = Some(peer_vk);
+        assert!(RpPairingFile::from_bytes(&only_key.to_bytes()).is_err());
+
+        // Only peer_identifier present -> rejected
+        let mut only_id = RpPairingFile::generate("test-host");
+        only_id.peer_identifier = Some("PEER-UUID-1234".into());
+        assert!(RpPairingFile::from_bytes(&only_id.to_bytes()).is_err());
     }
 }
