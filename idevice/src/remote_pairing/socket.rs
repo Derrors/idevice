@@ -1,7 +1,8 @@
 // Jackson Coxson
 
+use crate::pretty_print_plist;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use plist_macro::{plist, pretty_print_plist};
+use plist_macro::plist;
 use serde::Serialize;
 use serde_json::json;
 use std::{fmt::Debug, pin::Pin};
