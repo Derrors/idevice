@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 
 use plist::Dictionary;
-use tracing::warn;
 
 use crate::{Idevice, IdeviceError, IdeviceService, obf};
 
@@ -388,19 +387,22 @@ impl InstallationProxyClient {
         loop {
             let mut res = self.idevice.read_plist().await?;
 
-            if let Some(list) = res.remove("CurrentList").and_then(|x| x.into_array()) {
-                for v in list.into_iter() {
-                    values.push(v);
-                }
-            } else {
-                warn!("browse didn't contain current list");
+            let has_list =
+                if let Some(list) = res.remove("CurrentList").and_then(|x| x.into_array()) {
+                    values.extend(list);
+                    true
+                } else {
+                    false
+                };
+
+            if res.get("Status").and_then(|x| x.as_string()) == Some("Complete") {
                 break;
             }
 
-            if let Some(status) = res.get("Status").and_then(|x| x.as_string())
-                && status == "Complete"
-            {
-                break;
+            if !has_list {
+                return Err(IdeviceError::UnexpectedResponse(
+                    "browse response missing CurrentList before Complete".into(),
+                ));
             }
         }
         Ok(values)
@@ -462,5 +464,162 @@ impl crate::RsdService for InstallationProxyClient {
         let mut idevice = crate::Idevice::new(stream, "");
         idevice.rsd_checkin().await?;
         Ok(Self::new(idevice))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_framed_plist<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> plist::Value {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.unwrap();
+        plist::from_bytes(&body).unwrap()
+    }
+
+    async fn write_framed_plist<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, val: &plist::Value) {
+        let mut body = Vec::new();
+        val.to_writer_xml(&mut body).unwrap();
+        w.write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        w.write_all(&body).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browse_handles_final_complete_without_current_list_and_rejects_unexpected_frames() {
+        // 1) Multi-chunk browse ending with bare {"Status": "Complete"} (no CurrentList).
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            let server = tokio::spawn(async move {
+                let req = read_framed_plist(&mut server_io).await;
+                assert_eq!(
+                    req.as_dictionary()
+                        .and_then(|d| d.get("Command"))
+                        .and_then(plist::Value::as_string),
+                    Some("Browse")
+                );
+                let chunk1 = crate::plist!({
+                    "Status": "Browsing",
+                    "CurrentList": [
+                        { "CFBundleIdentifier": "com.example.one" },
+                        { "CFBundleIdentifier": "com.example.two" },
+                    ],
+                });
+                let chunk2 = crate::plist!({
+                    "Status": "Browsing",
+                    "CurrentList": [
+                        { "CFBundleIdentifier": "com.example.three" },
+                    ],
+                });
+                let done = crate::plist!({ "Status": "Complete" });
+                write_framed_plist(&mut server_io, &chunk1).await;
+                write_framed_plist(&mut server_io, &chunk2).await;
+                write_framed_plist(&mut server_io, &done).await;
+            });
+
+            let mut client = InstallationProxyClient::new(Idevice::new(Box::new(client_io), "t"));
+            let apps = client.browse(None).await.expect("browse must succeed");
+            server.await.unwrap();
+            let ids: Vec<&str> = apps
+                .iter()
+                .filter_map(|v| v.as_dictionary()?.get("CFBundleIdentifier")?.as_string())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["com.example.one", "com.example.two", "com.example.three"]
+            );
+        }
+
+        // 2) Final frame carrying both CurrentList and Status=Complete includes its entries.
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(8 * 1024);
+            let server = tokio::spawn(async move {
+                let _ = read_framed_plist(&mut server_io).await;
+                let combined = crate::plist!({
+                    "Status": "Complete",
+                    "CurrentList": [
+                        { "CFBundleIdentifier": "com.example.only" },
+                    ],
+                });
+                write_framed_plist(&mut server_io, &combined).await;
+            });
+
+            let mut client = InstallationProxyClient::new(Idevice::new(Box::new(client_io), "t"));
+            let apps = client.browse(None).await.expect("combined Complete frame");
+            server.await.unwrap();
+            assert_eq!(apps.len(), 1);
+            assert_eq!(
+                apps[0]
+                    .as_dictionary()
+                    .and_then(|d| d.get("CFBundleIdentifier"))
+                    .and_then(plist::Value::as_string),
+                Some("com.example.only")
+            );
+        }
+
+        // 3) Empty bare {"Status": "Complete"} succeeds with empty Vec.
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(4 * 1024);
+            let server = tokio::spawn(async move {
+                let _ = read_framed_plist(&mut server_io).await;
+                let done = crate::plist!({ "Status": "Complete" });
+                write_framed_plist(&mut server_io, &done).await;
+            });
+
+            let mut client = InstallationProxyClient::new(Idevice::new(Box::new(client_io), "t"));
+            let apps = client.browse(None).await.expect("empty Complete frame");
+            server.await.unwrap();
+            assert!(apps.is_empty());
+        }
+
+        // 4) Non-Complete frame missing CurrentList must fail with UnexpectedResponse (never silently truncate).
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(8 * 1024);
+            let server = tokio::spawn(async move {
+                let _ = read_framed_plist(&mut server_io).await;
+                let chunk1 = crate::plist!({
+                    "Status": "Browsing",
+                    "CurrentList": [ { "CFBundleIdentifier": "com.example.partial" } ],
+                });
+                let malformed = crate::plist!({ "Status": "Browsing" });
+                write_framed_plist(&mut server_io, &chunk1).await;
+                write_framed_plist(&mut server_io, &malformed).await;
+            });
+
+            let mut client = InstallationProxyClient::new(Idevice::new(Box::new(client_io), "t"));
+            let err = client
+                .browse(None)
+                .await
+                .expect_err("non-Complete frame without CurrentList must error");
+            server.await.unwrap();
+            assert!(
+                matches!(err, IdeviceError::UnexpectedResponse(_)),
+                "{err:?}"
+            );
+        }
+
+        // 5) Device error frame propagates typed IdeviceError.
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(4 * 1024);
+            let server = tokio::spawn(async move {
+                let _ = read_framed_plist(&mut server_io).await;
+                let err_frame = crate::plist!({ "Error": "DeviceLocked" });
+                write_framed_plist(&mut server_io, &err_frame).await;
+            });
+
+            let mut client = InstallationProxyClient::new(Idevice::new(Box::new(client_io), "t"));
+            let err = client
+                .browse(None)
+                .await
+                .expect_err("DeviceLocked error frame must propagate");
+            server.await.unwrap();
+            assert!(matches!(err, IdeviceError::DeviceLocked), "{err:?}");
+        }
     }
 }

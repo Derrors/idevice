@@ -105,7 +105,7 @@ impl TryFrom<u32> for XPCType {
 
 pub type Dictionary = IndexMap<String, XPCObject>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub enum XPCObject {
     Null,
     Bool(bool),
@@ -123,6 +123,52 @@ pub enum XPCObject {
     Uuid(uuid::Uuid),
 
     FileTransfer { msg_id: u64, data: Box<XPCObject> },
+}
+
+impl std::fmt::Debug for XPCObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Self::Dictionary(d) => {
+                struct RedactedDict<'a>(&'a Dictionary);
+                impl std::fmt::Debug for RedactedDict<'_> {
+                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        let mut m = f.debug_map();
+                        for (k, v) in self.0 {
+                            if crate::is_sensitive_plist_key(k) {
+                                match v {
+                                    XPCObject::Data(bytes) => {
+                                        m.entry(k, &format!("<redacted {} bytes>", bytes.len()));
+                                    }
+                                    _ => {
+                                        m.entry(k, &"<redacted>");
+                                    }
+                                }
+                            } else {
+                                m.entry(k, v);
+                            }
+                        }
+                        m.finish()
+                    }
+                }
+                f.debug_tuple("Dictionary").field(&RedactedDict(d)).finish()
+            }
+            Self::Array(a) => f.debug_tuple("Array").field(a).finish(),
+            Self::Double(v) => f.debug_tuple("Double").field(v).finish(),
+            Self::Int64(v) => f.debug_tuple("Int64").field(v).finish(),
+            Self::UInt64(v) => f.debug_tuple("UInt64").field(v).finish(),
+            Self::Date(v) => f.debug_tuple("Date").field(v).finish(),
+            Self::String(v) => f.debug_tuple("String").field(v).finish(),
+            Self::Data(v) => write!(f, "Data(<{} bytes>)", v.len()),
+            Self::Uuid(v) => f.debug_tuple("Uuid").field(v).finish(),
+            Self::FileTransfer { msg_id, data } => f
+                .debug_struct("FileTransfer")
+                .field("msg_id", msg_id)
+                .field("data", data)
+                .finish(),
+        }
+    }
 }
 
 impl From<plist::Value> for XPCObject {
@@ -747,5 +793,37 @@ mod tests {
         assert_eq!(XPCObject::calculate_padding(3), 1);
         assert_eq!(XPCObject::calculate_padding(4), 0);
         assert_eq!(XPCObject::calculate_padding(5), 3);
+    }
+
+    #[test]
+    fn xpc_object_debug_summarizes_data_length_and_redacts_sensitive_keys() {
+        let mut dict = Dictionary::new();
+        dict.insert(
+            "payload".into(),
+            XPCObject::Data(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42]),
+        );
+        dict.insert(
+            "HostPrivateKey".into(),
+            XPCObject::String("TOP_SECRET_PEM".into()),
+        );
+        dict.insert("EscrowBag".into(), XPCObject::Data(vec![0x99; 16]));
+        dict.insert("label".into(), XPCObject::String("hello".into()));
+
+        let msg = XPCMessage {
+            flags: 0x0000_0101,
+            message: Some(XPCObject::Dictionary(dict)),
+            message_id: Some(7),
+        };
+        let rendered = format!("{msg:#?}");
+        assert!(rendered.contains("Data(<5 bytes>)"), "{rendered}");
+        assert!(rendered.contains("<redacted 16 bytes>"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("hello"), "{rendered}");
+        for leaked in ["222", "173", "190", "239", "TOP_SECRET_PEM"] {
+            assert!(
+                !rendered.contains(leaked),
+                "XPCObject Debug output leaked {leaked:?}:\n{rendered}"
+            );
+        }
     }
 }

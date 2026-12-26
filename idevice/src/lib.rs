@@ -54,7 +54,7 @@ pub mod tunnel;
 #[cfg(feature = "xpc")]
 pub use xpc::RemoteXpcClient;
 
-use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};
+use plist_macro::plist;
 use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
 use rustls::{crypto::CryptoProvider, pki_types::ServerName};
@@ -66,6 +66,69 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, trace};
 
 use crate::services::lockdown::LockdownClient;
+
+/// Returns `true` for plist dictionary keys whose values carry private keys,
+/// pairing credentials, escrow bags, passwords, or shared secrets and must be
+/// redacted before debug logging.
+pub(crate) fn is_sensitive_plist_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("privatekey")
+        || lower.contains("private_key")
+        || lower.contains("escrowbag")
+        || lower.contains("escrow_bag")
+        || lower.contains("pairrecorddata")
+        || lower.contains("password")
+        || lower.contains("passcode")
+        || lower.contains("sharedsecret")
+        || lower.contains("shared_secret")
+}
+
+fn redact_sensitive_value(value: &plist::Value) -> plist::Value {
+    match value {
+        plist::Value::Data(bytes) => {
+            plist::Value::String(format!("<redacted {} bytes>", bytes.len()))
+        }
+        _ => plist::Value::String("<redacted>".to_string()),
+    }
+}
+
+fn redact_plist_dictionary(dict: &plist::Dictionary) -> plist::Dictionary {
+    let mut out = plist::Dictionary::new();
+    for (k, v) in dict {
+        let sanitized = if is_sensitive_plist_key(k) {
+            redact_sensitive_value(v)
+        } else {
+            redact_plist_value(v)
+        };
+        out.insert(k.clone(), sanitized);
+    }
+    out
+}
+
+fn redact_plist_value(value: &plist::Value) -> plist::Value {
+    match value {
+        plist::Value::Dictionary(d) => plist::Value::Dictionary(redact_plist_dictionary(d)),
+        plist::Value::Array(arr) => {
+            plist::Value::Array(arr.iter().map(redact_plist_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Pretty-prints a plist value for debug logging with sensitive keys redacted
+/// recursively so private keys, pairing record blobs, and escrow bags are never
+/// written to logs.
+pub(crate) fn pretty_print_plist(value: &plist::Value) -> String {
+    let redacted = redact_plist_value(value);
+    plist_macro::pretty_print_plist(&redacted)
+}
+
+/// Pretty-prints a plist dictionary for debug logging with sensitive keys
+/// redacted recursively.
+pub(crate) fn pretty_print_dictionary(dict: &plist::Dictionary) -> String {
+    let redacted = redact_plist_dictionary(dict);
+    plist_macro::pretty_print_dictionary(&redacted)
+}
 
 /// Reads exactly `len` bytes from `reader`, appending into `out`, without
 /// upfront-allocating `len` bytes when a peer claims a large frame and closes
@@ -1273,6 +1336,9 @@ impl IdeviceError {
             "PasswordProtected" => Some(Self::PasswordProtected),
             "UnsupportedWatchKey" => Some(Self::UnsupportedWatchKey),
             "MalformedCommand" => Some(Self::MalformedCommand),
+            s if s == "InvalidService" || s.starts_with("InvalidService ") => {
+                Some(Self::ServiceNotFound)
+            }
             "InternalError" => {
                 let detailed_error = context
                     .get("DetailedError")
@@ -1572,5 +1638,141 @@ mod error_display_tests {
         );
         let got_bin = receiver.read_plist_value().await.unwrap();
         assert_eq!(got_bin, value);
+    }
+
+    #[test]
+    fn pretty_print_redacts_sensitive_keys_recursively_without_leaking_bytes() {
+        let secret_host_key = b"-----BEGIN RSA PRIVATE KEY-----\nSUPERSECRET_HOST_KEY_BYTES";
+        let secret_root_key = b"-----BEGIN RSA PRIVATE KEY-----\nSUPERSECRET_ROOT_KEY_BYTES";
+        let secret_dev_key = b"SUPERSECRET_DEVICE_PRIVATE_KEY";
+        let secret_escrow = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+        let secret_pair_blob = b"<plist>HostPrivateKey_RAW_BLOB_CONTENT</plist>";
+        let public_key_bytes = [0x11u8, 0x22, 0x33, 0x44];
+
+        let mut pair_record = plist::Dictionary::new();
+        pair_record.insert(
+            "HostPrivateKey".into(),
+            plist::Value::Data(secret_host_key.to_vec()),
+        );
+        pair_record.insert(
+            "RootPrivateKey".into(),
+            plist::Value::Data(secret_root_key.to_vec()),
+        );
+        pair_record.insert(
+            "DevicePrivateKey".into(),
+            plist::Value::Data(secret_dev_key.to_vec()),
+        );
+        pair_record.insert(
+            "EscrowBag".into(),
+            plist::Value::Data(secret_escrow.to_vec()),
+        );
+        pair_record.insert(
+            "DevicePublicKey".into(),
+            plist::Value::Data(public_key_bytes.to_vec()),
+        );
+        pair_record.insert("HostID".into(), plist::Value::String("HOST-UUID-1".into()));
+
+        let mut nested_pw = plist::Dictionary::new();
+        nested_pw.insert("Password".into(), plist::Value::String("s3cr3t-pw!".into()));
+        nested_pw.insert("NewPassword".into(), plist::Value::String("n3w-pw!".into()));
+
+        let mut root = plist::Dictionary::new();
+        root.insert("Request".into(), plist::Value::String("Pair".into()));
+        root.insert("PairRecord".into(), plist::Value::Dictionary(pair_record));
+        root.insert(
+            "PairRecordData".into(),
+            plist::Value::Data(secret_pair_blob.to_vec()),
+        );
+        root.insert(
+            "Items".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(nested_pw)]),
+        );
+
+        let dict_out = super::pretty_print_dictionary(&root);
+        let val_out = super::pretty_print_plist(&plist::Value::Dictionary(root));
+
+        for rendered in [&dict_out, &val_out] {
+            // None of the secret byte previews (hex or ASCII) may leak.
+            for forbidden in [
+                "2D 2D 2D 2D",
+                "DE AD BE EF",
+                "3C 70 6C 69",
+                "53 55 50 45",
+                "SUPERSECRET",
+                "s3cr3t-pw!",
+                "n3w-pw!",
+                "RAW_BLOB_CONTENT",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "redacted debug plist leaked {forbidden:?}:\n{rendered}"
+                );
+            }
+            // Non-sensitive fields remain useful for debugging, and redacted markers show lengths.
+            assert!(rendered.contains("HOST-UUID-1"), "{rendered}");
+            assert!(rendered.contains("11 22 33 44"), "{rendered}");
+            assert!(
+                rendered.contains(&format!("<redacted {} bytes>", secret_host_key.len())),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("<redacted {} bytes>", secret_escrow.len())),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("<redacted {} bytes>", secret_pair_blob.len())),
+                "{rendered}"
+            );
+            assert!(rendered.contains("\"<redacted>\""), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_service_and_space_suffix_map_to_service_not_found_only() {
+        let empty = plist::Dictionary::new();
+        assert!(matches!(
+            IdeviceError::from_device_error_type("InvalidService", &empty),
+            Some(IdeviceError::ServiceNotFound)
+        ));
+        assert!(matches!(
+            IdeviceError::from_device_error_type("InvalidService (not mounted)", &empty),
+            Some(IdeviceError::ServiceNotFound)
+        ));
+        assert!(
+            IdeviceError::from_device_error_type("InvalidServiceExtra", &empty).is_none(),
+            "InvalidServiceExtra must NOT match ServiceNotFound"
+        );
+
+        // End-to-end through `Idevice::read_plist`.
+        for (raw_err, expect_not_found) in [
+            ("InvalidService", true),
+            ("InvalidService (not mounted)", true),
+            ("InvalidServiceExtra", false),
+        ] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let msg = crate::plist!({ "Error": raw_err });
+            let mut body = Vec::new();
+            msg.to_writer_xml(&mut body).unwrap();
+            server
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            server.write_all(&body).await.unwrap();
+            drop(server);
+
+            let mut dev = Idevice::new(Box::new(client), "test");
+            let err = dev.read_plist().await.unwrap_err();
+            if expect_not_found {
+                assert!(
+                    matches!(err, IdeviceError::ServiceNotFound),
+                    "expected ServiceNotFound for {raw_err:?}, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, IdeviceError::UnknownErrorType(ref s) if s == "InvalidServiceExtra"),
+                    "expected UnknownErrorType(\"InvalidServiceExtra\") for {raw_err:?}, got {err:?}"
+                );
+            }
+        }
     }
 }

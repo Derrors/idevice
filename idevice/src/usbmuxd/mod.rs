@@ -83,6 +83,41 @@ impl UsbmuxdAddr {
     pub const DEFAULT_PORT: u16 = 27015;
     /// Default Unix socket path for usbmuxd
     pub const SOCKET_FILE: &'static str = "/var/run/usbmuxd";
+    /// Connect timeout applied only to local loopback TCP sockets on Windows
+    /// (where an absent Apple Devices listener can otherwise stall TCP SYN
+    /// retries for ~2 s). Non-loopback remote `USBMUXD_SOCKET_ADDRESS` targets
+    /// are never capped by this timeout.
+    const WINDOWS_LOOPBACK_CONNECT_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_millis(500);
+
+    fn tcp_connect_timeout_for(is_windows: bool, addr: SocketAddr) -> Option<std::time::Duration> {
+        if is_windows && addr.ip().is_loopback() {
+            Some(Self::WINDOWS_LOOPBACK_CONNECT_TIMEOUT)
+        } else {
+            None
+        }
+    }
+
+    async fn connect_with_timeout<T, F>(
+        fut: F,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<T, IdeviceError>
+    where
+        F: std::future::Future<Output = std::io::Result<T>>,
+    {
+        match timeout {
+            Some(dur) => tokio::time::timeout(dur, fut)
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out connecting to loopback usbmuxd",
+                    )
+                })?
+                .map_err(Into::into),
+            None => Ok(fut.await?),
+        }
+    }
 
     /// Connects to the usbmuxd service
     ///
@@ -95,7 +130,13 @@ impl UsbmuxdAddr {
         Ok(match self {
             #[cfg(unix)]
             Self::UnixSocket(addr) => Box::new(tokio::net::UnixStream::connect(addr).await?),
-            Self::TcpSocket(addr) => Box::new(tokio::net::TcpStream::connect(addr).await?),
+            Self::TcpSocket(addr) => Box::new(
+                Self::connect_with_timeout(
+                    tokio::net::TcpStream::connect(addr),
+                    Self::tcp_connect_timeout_for(cfg!(windows), *addr),
+                )
+                .await?,
+            ),
         })
     }
 
@@ -597,5 +638,50 @@ mod tests {
             matches!(err, IdeviceError::Socket(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn windows_loopback_connect_timeout_policy_and_enforcement() {
+        let lo_v4: SocketAddr = "127.0.0.1:27015".parse().unwrap();
+        let lo_v6: SocketAddr = "[::1]:27015".parse().unwrap();
+        let lan_v4: SocketAddr = "192.168.1.50:27015".parse().unwrap();
+        let lan_v6: SocketAddr = "[fd00::1]:27015".parse().unwrap();
+
+        // Windows loopback targets get the 500 ms connect timeout.
+        assert_eq!(
+            UsbmuxdAddr::tcp_connect_timeout_for(true, lo_v4),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            UsbmuxdAddr::tcp_connect_timeout_for(true, lo_v6),
+            Some(std::time::Duration::from_millis(500))
+        );
+
+        // Non-loopback targets (custom remote USBMUXD_SOCKET_ADDRESS) NEVER get the 500 ms cap,
+        // and non-Windows platforms NEVER get it either.
+        assert_eq!(UsbmuxdAddr::tcp_connect_timeout_for(true, lan_v4), None);
+        assert_eq!(UsbmuxdAddr::tcp_connect_timeout_for(true, lan_v6), None);
+        assert_eq!(UsbmuxdAddr::tcp_connect_timeout_for(false, lo_v4), None);
+        assert_eq!(UsbmuxdAddr::tcp_connect_timeout_for(false, lo_v6), None);
+
+        // Timeout helper returns TimedOut socket error on stall and passes through ready results.
+        let err = UsbmuxdAddr::connect_with_timeout(
+            std::future::pending::<std::io::Result<()>>(),
+            Some(std::time::Duration::from_millis(15)),
+        )
+        .await
+        .expect_err("stalled connect must time out");
+        assert!(
+            matches!(err, IdeviceError::Socket(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+
+        let ok = UsbmuxdAddr::connect_with_timeout(
+            std::future::ready(Ok::<u8, std::io::Error>(7)),
+            Some(std::time::Duration::from_millis(500)),
+        )
+        .await
+        .expect("ready connect must succeed");
+        assert_eq!(ok, 7);
     }
 }

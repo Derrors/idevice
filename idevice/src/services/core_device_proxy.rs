@@ -206,6 +206,11 @@ impl CoreDeviceProxy {
             .info
             .server_address
             .parse::<std::net::IpAddr>()?;
+        if our_ip.is_ipv4() != their_ip.is_ipv4() {
+            return Err(IdeviceError::UnexpectedResponse(format!(
+                "CDTunnel client_address ({our_ip}) and server_address ({their_ip}) must use the same IP address family"
+            )));
+        }
         // The inner stream is Box<dyn crate::ReadWrite> but jktcp wants Box<dyn jktcp::ReadWrite>.
         // Both traits have the same bounds, and IdeviceSocket implements both.
         // Re-box through the jktcp trait.
@@ -679,6 +684,70 @@ mod tests {
         async fn with_mtu_rustls_loopback_caps_every_application_record_to_8192_bytes() {
             run_rustls_loopback_case(&rustls::version::TLS12).await;
             run_rustls_loopback_case(&rustls::version::TLS13).await;
+        }
+    }
+
+    #[cfg(feature = "tunnel_tcp_stack")]
+    #[tokio::test]
+    async fn create_software_tunnel_rejects_mismatched_ip_families_and_accepts_matching() {
+        async fn make_proxy(client_addr: &str, server_addr: &str) -> CoreDeviceProxy {
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            let c_addr = client_addr.to_string();
+            let s_addr = server_addr.to_string();
+            let server = tokio::spawn(async move {
+                let mut magic = [0u8; 8];
+                server_io.read_exact(&mut magic).await.unwrap();
+                let mut len_buf = [0u8; 2];
+                server_io.read_exact(&mut len_buf).await.unwrap();
+                let mut req = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+                server_io.read_exact(&mut req).await.unwrap();
+
+                let resp = serde_json::json!({
+                    "type": "clientHandshakeResponse",
+                    "clientParameters": {
+                        "address": c_addr,
+                        "netmask": "ffff:ffff:ffff:ffff::",
+                        "mtu": 16000
+                    },
+                    "serverAddress": s_addr,
+                    "serverRSDPort": 58783
+                });
+                let body = serde_json::to_vec(&resp).unwrap();
+                server_io.write_all(b"CDTunnel").await.unwrap();
+                server_io
+                    .write_all(&(body.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                server_io.write_all(&body).await.unwrap();
+                server_io.flush().await.unwrap();
+            });
+            let proxy = CoreDeviceProxy::with_mtu(Idevice::new(Box::new(client_io), "t"), 16000)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            proxy
+        }
+
+        // Mixed IPv6/IPv4 and IPv4/IPv6 must fail cleanly with UnexpectedResponse before jktcp.
+        for (client_addr, server_addr) in [("fd00::2", "10.0.0.1"), ("10.0.0.2", "fd00::1")] {
+            let proxy = make_proxy(client_addr, server_addr).await;
+            let err = proxy
+                .create_software_tunnel()
+                .expect_err("mismatched IP families must be rejected");
+            assert!(
+                matches!(err, IdeviceError::UnexpectedResponse(_)),
+                "expected UnexpectedResponse for ({client_addr}, {server_addr}), got {err:?}"
+            );
+        }
+
+        // Matching IPv6/IPv6 and IPv4/IPv4 succeed.
+        for (client_addr, server_addr) in [("fd00::2", "fd00::1"), ("10.0.0.2", "10.0.0.1")] {
+            let proxy = make_proxy(client_addr, server_addr).await;
+            let adapter = proxy
+                .create_software_tunnel()
+                .expect("matching IP families must succeed");
+            assert_eq!(adapter.host_ip().to_string(), client_addr);
+            assert_eq!(adapter.peer_ip().to_string(), server_addr);
         }
     }
 }
