@@ -199,7 +199,7 @@ impl<R: ReadWrite> Http2Client<R> {
         }
     }
 
-    pub async fn set_settings(
+    pub(crate) fn queue_settings(
         &mut self,
         settings: Vec<frame::Setting>,
         stream_id: u32,
@@ -217,10 +217,20 @@ impl<R: ReadWrite> Http2Client<R> {
         }
         .serialize();
         self.queue_frame(&frame);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn set_settings(
+        &mut self,
+        settings: Vec<frame::Setting>,
+        stream_id: u32,
+    ) -> Result<(), IdeviceError> {
+        self.queue_settings(settings, stream_id)?;
         self.drain_write_buf().await
     }
 
-    pub async fn window_update(
+    pub(crate) fn queue_window_update(
         &mut self,
         increment_size: u32,
         stream_id: u32,
@@ -238,15 +248,37 @@ impl<R: ReadWrite> Http2Client<R> {
                 .saturating_add(increment_size)
                 .min(0x7FFF_FFFF);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn window_update(
+        &mut self,
+        increment_size: u32,
+        stream_id: u32,
+    ) -> Result<(), IdeviceError> {
+        self.queue_window_update(increment_size, stream_id)?;
         self.drain_write_buf().await
     }
 
-    pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
+    pub(crate) fn queue_open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
         self.ensure_healthy()?;
         // Sometimes Apple is silly and sends data to a stream that isn't open
         self.cache.entry(stream_id).or_default();
         let frame = frame::HeadersFrame { stream_id }.serialize();
         self.queue_frame(&frame);
+        Ok(())
+    }
+
+    pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
+        self.queue_open_stream(stream_id)?;
+        self.drain_write_buf().await
+    }
+
+    /// Flush all queued outbound HTTP/2 frames to the underlying transport in
+    /// one coalesced write/flush pass.
+    pub(crate) async fn flush(&mut self) -> Result<(), IdeviceError> {
+        self.ensure_healthy()?;
         self.drain_write_buf().await
     }
 
@@ -267,10 +299,29 @@ impl<R: ReadWrite> Http2Client<R> {
         self.send_slice(&payload, stream_id, true).await
     }
 
-    /// Internal borrowed-slice send path so callers like
-    /// [`crate::xpc::RemoteXpcClient::send_file_transfer`] do not need to clone
-    /// large `&[u8]` payloads into a `Vec<u8>` before framing.
-    pub(crate) async fn send_slice(
+    #[cfg(test)]
+    pub(crate) fn has_stream_cache(&self, stream_id: u32) -> bool {
+        self.cache.contains_key(&stream_id)
+    }
+
+    /// Queue flow-controlled DATA frame(s) for `payload` into `write_buf`
+    /// without flushing yet (flushing only if the peer's send window is
+    /// currently exhausted and we must await a `WINDOW_UPDATE`).
+    ///
+    /// Always emits `end_stream = false`; callers needing `END_STREAM` must go
+    /// through [`Self::send_end_stream`] / [`Self::send_slice`] so
+    /// `finished_file_transfer_streams` is updated strictly after
+    /// `drain_write_buf()` succeeds.
+    pub(crate) async fn queue_data_frames(
+        &mut self,
+        payload: &[u8],
+        stream_id: u32,
+    ) -> Result<(), IdeviceError> {
+        self.queue_data_frames_inner(payload, stream_id, false)
+            .await
+    }
+
+    async fn queue_data_frames_inner(
         &mut self,
         payload: &[u8],
         stream_id: u32,
@@ -278,12 +329,9 @@ impl<R: ReadWrite> Http2Client<R> {
     ) -> Result<(), IdeviceError> {
         const MAX_FRAME_SIZE: usize = 16384;
         self.ensure_healthy()?;
-        if !self.write_buf.is_empty() {
-            self.drain_write_buf().await?;
-        }
 
         // Always send at least one frame, even for an empty payload. An empty
-        // DATA frame costs no flow-control window, so send it directly.
+        // DATA frame costs no flow-control window, so queue it directly.
         if payload.is_empty() {
             let frame = frame::DataFrame {
                 stream_id,
@@ -293,10 +341,6 @@ impl<R: ReadWrite> Http2Client<R> {
             }
             .serialize();
             self.queue_frame(&frame);
-            self.drain_write_buf().await?;
-            if end_stream {
-                self.finished_file_transfer_streams.insert(stream_id);
-            }
             return Ok(());
         }
 
@@ -337,7 +381,9 @@ impl<R: ReadWrite> Http2Client<R> {
             // Once a multi-frame payload starts queuing chunks, any timeout,
             // error, or dropped future before the final chunk finishes leaves
             // a truncated higher-level message on `stream_id`. Mark poisoned
-            // until the complete payload is queued and flushed.
+            // until every frame of the payload has been serialized into the
+            // cancel-safe `write_buf` (subsequent `drain_write_buf` re-poisons
+            // on any transport write/flush error).
             if offset == 0 && !is_last {
                 self.poisoned = true;
             }
@@ -357,11 +403,29 @@ impl<R: ReadWrite> Http2Client<R> {
                 .expect("seeded by available_send_window above") -= take as i64;
             offset += take;
         }
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Internal borrowed-slice send path so callers like
+    /// [`crate::xpc::RemoteXpcClient::send_file_transfer`] do not need to clone
+    /// large `&[u8]` payloads into a `Vec<u8>` before framing.
+    pub(crate) async fn send_slice(
+        &mut self,
+        payload: &[u8],
+        stream_id: u32,
+        end_stream: bool,
+    ) -> Result<(), IdeviceError> {
+        self.ensure_healthy()?;
+        if !self.write_buf.is_empty() {
+            self.drain_write_buf().await?;
+        }
+        self.queue_data_frames_inner(payload, stream_id, end_stream)
+            .await?;
         self.drain_write_buf().await?;
         if end_stream {
             self.finished_file_transfer_streams.insert(stream_id);
         }
-        self.poisoned = false;
         Ok(())
     }
 
@@ -1369,5 +1433,70 @@ mod tests {
         peer_io.write_all(&frame).await.unwrap();
         let got = client.read(1).await.unwrap();
         assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn queue_data_frames_multi_frame_resets_poisoned_and_queue_open_stream_seeds_cache() {
+        let (client_io, mut peer_io) = tokio::io::duplex(128 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        let mut magic = [0u8; 24];
+        peer_io.read_exact(&mut magic).await.unwrap();
+
+        client.queue_open_stream(1).unwrap();
+        client.queue_open_stream(3).unwrap();
+        assert!(
+            client.cache.contains_key(&1),
+            "stream 1 cache must be seeded"
+        );
+        assert!(
+            client.cache.contains_key(&3),
+            "stream 3 cache must be seeded"
+        );
+
+        // Multi-frame payload (> 16 KiB MAX_FRAME_SIZE) queued via `queue_data_frames`
+        // must clear `self.poisoned` once all frames are serialized into `write_buf`
+        // so `flush()` and follow-up calls succeed.
+        let payload: Vec<u8> = (0..24 * 1024usize)
+            .map(|i| ((i * 13) % 251) as u8)
+            .collect();
+        client.queue_data_frames(&payload, 1).await.unwrap();
+        assert!(
+            !client.poisoned,
+            "completed multi-frame queue_data_frames must not leave connection poisoned"
+        );
+        client
+            .flush()
+            .await
+            .expect("flush after multi-frame queue_data_frames must succeed");
+
+        assert!(
+            matches!(read_peer_frame(&mut peer_io).await, Frame::Headers(h) if h.stream_id == 1)
+        );
+        assert!(
+            matches!(read_peer_frame(&mut peer_io).await, Frame::Headers(h) if h.stream_id == 3)
+        );
+        let mut received = Vec::new();
+        while received.len() < payload.len() {
+            match read_peer_frame(&mut peer_io).await {
+                Frame::Data(d) => {
+                    assert_eq!(d.stream_id, 1);
+                    assert!(!d.end_stream);
+                    received.extend_from_slice(&d.payload);
+                }
+                other => panic!("expected DATA frame, got {other:?}"),
+            }
+        }
+        assert_eq!(received, payload);
+
+        // Follow-up queued frame + flush continues working cleanly.
+        client.queue_data_frames(b"after", 3).await.unwrap();
+        client.flush().await.unwrap();
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, 3);
+                assert_eq!(d.payload, b"after");
+            }
+            other => panic!("expected follow-up DATA frame, got {other:?}"),
+        }
     }
 }

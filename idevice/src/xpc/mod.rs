@@ -100,40 +100,48 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
     }
 
     pub async fn do_handshake(&mut self) -> Result<(), IdeviceError> {
-        self.h2_client
-            .set_settings(
-                vec![
-                    Setting::MaxConcurrentStreams(100),
-                    Setting::InitialWindowSize(1048576),
-                ],
-                0,
-            )
-            .await?;
-        self.h2_client.window_update(983041, 0).await?;
-        self.h2_client.open_stream(1).await?; // root channel
-
-        debug!("Sending empty dictionary");
-        self.send_root(XPCMessage::new(
+        let empty_dict = XPCMessage::new(
             Some(XPCFlag::AlwaysSet),
             Some(XPCObject::Dictionary(Default::default())),
             None,
-        ))
-        .await?;
-
-        debug!("Opening reply stream");
-        self.h2_client.open_stream(REPLY_CHANNEL).await?;
-        self.send_reply(XPCMessage::new(
+        )
+        .encode(self.root_id)?;
+        let reply_init = XPCMessage::new(
             Some(XPCFlag::InitHandshake | XPCFlag::AlwaysSet),
             None,
             None,
-        ))
-        .await?;
+        )
+        .encode(self.root_id)?;
+        let weird_flags =
+            XPCMessage::new(Some(XPCFlag::Custom(0x201)), None, None).encode(self.root_id)?;
 
-        debug!("Sending weird flags");
-        self.send_root(XPCMessage::new(Some(XPCFlag::Custom(0x201)), None, None))
+        self.h2_client.queue_settings(
+            vec![
+                Setting::MaxConcurrentStreams(100),
+                Setting::InitialWindowSize(1048576),
+            ],
+            0,
+        )?;
+        self.h2_client.queue_window_update(983041, 0)?;
+        self.h2_client.queue_open_stream(ROOT_CHANNEL)?;
+
+        debug!("Sending empty dictionary");
+        self.h2_client
+            .queue_data_frames(&empty_dict, ROOT_CHANNEL)
             .await?;
 
-        Ok(())
+        debug!("Opening reply stream");
+        self.h2_client.queue_open_stream(REPLY_CHANNEL)?;
+        self.h2_client
+            .queue_data_frames(&reply_init, REPLY_CHANNEL)
+            .await?;
+
+        debug!("Sending weird flags");
+        self.h2_client
+            .queue_data_frames(&weird_flags, ROOT_CHANNEL)
+            .await?;
+
+        self.h2_client.flush().await
     }
 
     /// Announce ourselves to the device's `remoted` as a modern (non-legacy)
@@ -259,13 +267,6 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
     async fn send_root(&mut self, msg: XPCMessage) -> Result<(), IdeviceError> {
         self.h2_client
             .send(msg.encode(self.root_id)?, ROOT_CHANNEL)
-            .await?;
-        Ok(())
-    }
-
-    async fn send_reply(&mut self, msg: XPCMessage) -> Result<(), IdeviceError> {
-        self.h2_client
-            .send(msg.encode(self.root_id)?, REPLY_CHANNEL)
             .await?;
         Ok(())
     }
@@ -476,5 +477,190 @@ mod tests {
             client.next_outbound_file_stream,
             FIRST_OUTBOUND_FILE_STREAM + 2
         );
+    }
+
+    #[tokio::test]
+    async fn do_handshake_coalesces_all_frames_into_single_write_and_flush() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Debug)]
+        struct CountingTransport {
+            inner: tokio::io::DuplexStream,
+            writes: Arc<AtomicUsize>,
+            flushes: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for CountingTransport {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for CountingTransport {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes.fetch_add(1, Ordering::AcqRel);
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let transport = CountingTransport {
+            inner: client_io,
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+        };
+
+        let mut client = RemoteXpcClient::new(transport).await.unwrap();
+        let mut magic = [0u8; 24];
+        peer_io.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // Reset counters before `do_handshake`: all 7 HTTP/2 frames must be emitted
+        // in a single contiguous `poll_write` + single `poll_flush`.
+        writes.store(0, Ordering::Release);
+        flushes.store(0, Ordering::Release);
+
+        client.do_handshake().await.unwrap();
+        assert!(
+            client.h2_client.has_stream_cache(ROOT_CHANNEL)
+                && client.h2_client.has_stream_cache(REPLY_CHANNEL),
+            "do_handshake must seed stream caches for ROOT_CHANNEL and REPLY_CHANNEL"
+        );
+
+        assert_eq!(
+            writes.load(Ordering::Acquire),
+            1,
+            "do_handshake must coalesce all 7 frames into 1 write"
+        );
+        assert_eq!(
+            flushes.load(Ordering::Acquire),
+            1,
+            "do_handshake must flush exactly once"
+        );
+
+        // Verify the exact wire sequence of all 7 HTTP/2 frames is bit-for-bit unchanged.
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Settings(s) => {
+                assert_eq!(s.stream_id, 0);
+                assert_eq!(s.flags, 0);
+                assert!(
+                    matches!(
+                        s.settings.as_slice(),
+                        [
+                            Setting::MaxConcurrentStreams(100),
+                            Setting::InitialWindowSize(1048576),
+                        ]
+                    ),
+                    "unexpected settings: {:?}",
+                    s.settings
+                );
+            }
+            other => panic!("frame 1: expected SETTINGS, got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::WindowUpdate(w) => {
+                assert_eq!(w.stream_id, 0);
+                assert_eq!(w.increment_size, 983041);
+            }
+            other => panic!("frame 2: expected WINDOW_UPDATE, got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Headers(h) => assert_eq!(h.stream_id, ROOT_CHANNEL),
+            other => panic!("frame 3: expected HEADERS(1), got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, ROOT_CHANNEL);
+                assert!(!d.end_stream);
+                let expected = XPCMessage::new(
+                    Some(XPCFlag::AlwaysSet),
+                    Some(XPCObject::Dictionary(Default::default())),
+                    None,
+                )
+                .encode(1)
+                .unwrap();
+                assert_eq!(d.payload, expected);
+            }
+            other => panic!("frame 4: expected DATA(1, empty dict), got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Headers(h) => assert_eq!(h.stream_id, REPLY_CHANNEL),
+            other => panic!("frame 5: expected HEADERS(3), got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, REPLY_CHANNEL);
+                assert!(!d.end_stream);
+                let expected = XPCMessage::new(
+                    Some(XPCFlag::InitHandshake | XPCFlag::AlwaysSet),
+                    None,
+                    None,
+                )
+                .encode(1)
+                .unwrap();
+                assert_eq!(d.payload, expected);
+            }
+            other => panic!("frame 6: expected DATA(3, InitHandshake), got {other:?}"),
+        }
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, ROOT_CHANNEL);
+                assert!(!d.end_stream);
+                let expected = XPCMessage::new(Some(XPCFlag::Custom(0x201)), None, None)
+                    .encode(1)
+                    .unwrap();
+                assert_eq!(d.payload, expected);
+            }
+            other => panic!("frame 7: expected DATA(1, Custom(0x201)), got {other:?}"),
+        }
+
+        // Subsequent send works cleanly with zero leftover buffered bytes.
+        writes.store(0, Ordering::Release);
+        flushes.store(0, Ordering::Release);
+        client
+            .send_object(crate::xpc!({ "Ping": true }), false)
+            .await
+            .unwrap();
+        assert_eq!(writes.load(Ordering::Acquire), 1);
+        assert_eq!(flushes.load(Ordering::Acquire), 1);
+        match read_peer_frame(&mut peer_io).await {
+            Frame::Data(d) => {
+                assert_eq!(d.stream_id, ROOT_CHANNEL);
+                let msg = XPCMessage::decode(&d.payload).unwrap();
+                assert_eq!(
+                    msg.message
+                        .as_ref()
+                        .and_then(|o| o.as_dictionary())
+                        .and_then(|m| m.get("Ping")),
+                    Some(&XPCObject::Bool(true))
+                );
+            }
+            other => panic!("expected post-handshake DATA frame, got {other:?}"),
+        }
     }
 }
