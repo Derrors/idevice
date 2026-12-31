@@ -559,15 +559,20 @@ impl LockdownClient {
             }
         };
 
-        let wifi_mac = self.get_value(Some("WiFiAddress"), None).await?;
-        let wifi_mac = match wifi_mac.as_string() {
-            Some(w) => w,
-            None => {
+        // iOS 4 only gives the address inside a secure session, which needs a pairing first
+        let wifi_mac = match self.get_value(Some("WiFiAddress"), None).await {
+            Ok(Value::String(w)) => Some(w),
+            Ok(_) => {
                 tracing::warn!("Did not get WiFiAddress string");
                 return Err(IdeviceError::UnexpectedResponse(
                     "missing WiFiAddress string in pair response".into(),
                 ));
             }
+            Err(IdeviceError::GetProhibited) => {
+                tracing::warn!("Device refused to give its WiFi address, pairing without it");
+                None
+            }
+            Err(e) => return Err(e),
         };
 
         let ca = crate::ca::generate_certificates(&pub_key, None).map_err(|e| {
@@ -581,7 +586,7 @@ impl LockdownClient {
             "HostCertificate": ca.host_cert.clone(),
             "HostID": host_id,
             "RootCertificate": ca.host_cert,
-            "WiFiMACAddress": wifi_mac,
+            "WiFiMACAddress":? wifi_mac,
             "SystemBUID": system_buid,
         });
 
