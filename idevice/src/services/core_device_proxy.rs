@@ -598,7 +598,7 @@ mod tests {
                 system_buid: "SYS".into(),
                 host_id: "HOST".into(),
                 escrow_bag: None,
-                wifi_mac_address: "00:00:00:00:00:00".into(),
+                wifi_mac_address: Some("00:00:00:00:00:00".into()),
                 udid: None,
             };
 

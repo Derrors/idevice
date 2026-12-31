@@ -536,6 +536,9 @@ impl LockdownClient {
     /// assembles the pair record (WITHOUT `HostPrivateKey`, which is inserted only after the device
     /// accepts the pairing) plus the outgoing request.
     ///
+    /// The request carries certificates only: `RootPrivateKey` is in the returned record, not in the
+    /// request. It is the same key as `HostPrivateKey`, which authenticates this host to the device.
+    ///
     /// # Returns
     /// A tuple of `(request, pair_record_without_host_private_key, ca_private_key)`.
     #[cfg(feature = "pair")]
@@ -556,15 +559,20 @@ impl LockdownClient {
             }
         };
 
-        let wifi_mac = self.get_value(Some("WiFiAddress"), None).await?;
-        let wifi_mac = match wifi_mac.as_string() {
-            Some(w) => w,
-            None => {
+        // iOS 4 only gives the address inside a secure session, which needs a pairing first
+        let wifi_mac = match self.get_value(Some("WiFiAddress"), None).await {
+            Ok(Value::String(w)) => Some(w),
+            Ok(_) => {
                 tracing::warn!("Did not get WiFiAddress string");
                 return Err(IdeviceError::UnexpectedResponse(
                     "missing WiFiAddress string in pair response".into(),
                 ));
             }
+            Err(IdeviceError::GetProhibited) => {
+                tracing::warn!("Device refused to give its WiFi address, pairing without it");
+                None
+            }
+            Err(e) => return Err(e),
         };
 
         let ca = crate::ca::generate_certificates(&pub_key, None).map_err(|e| {
@@ -572,14 +580,13 @@ impl LockdownClient {
                 "failed to generate pairing certificates: {e}"
             ))
         })?;
-        let pair_record = crate::plist!(dict {
+        let mut pair_record = crate::plist!(dict {
             "DevicePublicKey": pub_key,
             "DeviceCertificate": ca.dev_cert,
             "HostCertificate": ca.host_cert.clone(),
             "HostID": host_id,
             "RootCertificate": ca.host_cert,
-            "RootPrivateKey": ca.private_key.clone(),
-            "WiFiMACAddress": wifi_mac,
+            "WiFiMACAddress":? wifi_mac,
             "SystemBUID": system_buid,
         });
 
@@ -593,6 +600,12 @@ impl LockdownClient {
                 "ExtendedPairingErrors": true
             }
         });
+
+        // Only now that the request has its copy: private keys never leave this host.
+        pair_record.insert(
+            "RootPrivateKey".into(),
+            plist::Value::Data(ca.private_key.clone()),
+        );
 
         Ok((req, pair_record, ca.private_key))
     }
@@ -668,5 +681,101 @@ impl From<Idevice> for LockdownClient {
     /// Converts an existing device connection into a lockdown client
     fn from(value: Idevice) -> Self {
         Self::new(value)
+    }
+}
+
+#[cfg(all(test, feature = "pair"))]
+mod tests {
+    use super::*;
+    use rsa::pkcs1::EncodeRsaPublicKey;
+
+    /// Plays lockdownd for one pairing: answers each `Pair` with the next of `replies`, and returns
+    /// the `Pair` requests it got.
+    async fn fake_lockdownd(
+        stream: tokio::io::DuplexStream,
+        device_public_key: Vec<u8>,
+        replies: Vec<Value>,
+    ) -> Vec<plist::Dictionary> {
+        let mut device = Idevice::new(Box::new(stream), "fake-lockdownd");
+        let mut replies = replies.into_iter();
+        let mut pair_requests = Vec::new();
+        while replies.len() > 0 {
+            let request = device.read_plist().await.unwrap();
+            let reply = match request.get("Request").and_then(Value::as_string) {
+                Some("GetValue") => match request.get("Key").and_then(Value::as_string) {
+                    Some("DevicePublicKey") => {
+                        crate::plist!({ "Value": device_public_key.clone() })
+                    }
+                    Some("WiFiAddress") => crate::plist!({ "Value": "aa:bb:cc:dd:ee:ff" }),
+                    other => panic!("unexpected GetValue key {other:?}"),
+                },
+                Some("Pair") => {
+                    pair_requests.push(request);
+                    replies.next().unwrap()
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            device.send_plist(reply).await.unwrap();
+        }
+        pair_requests
+    }
+
+    #[tokio::test]
+    async fn pairing_keeps_private_keys_out_of_the_request_and_in_the_record() {
+        let device_key = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let device_public_key = rsa::PublicKey::from(&device_key)
+            .to_pkcs1_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .into_bytes();
+        let accepted = crate::plist!({ "Request": "Pair", "EscrowBag": vec![7u8; 32] });
+        let pending = crate::plist!({ "Request": "Pair", "Error": "PairingDialogResponsePending" });
+
+        // `pair` sends its request again while the Trust dialog is open, `pair_once` sends it once
+        for (once, replies) in [
+            (true, vec![accepted.clone()]),
+            (false, vec![pending, accepted]),
+        ] {
+            let expected_requests = replies.len();
+            let (client_io, device_io) = tokio::io::duplex(64 * 1024);
+            let device = tokio::spawn(fake_lockdownd(
+                device_io,
+                device_public_key.clone(),
+                replies,
+            ));
+            let mut client = LockdownClient::new(Idevice::new(Box::new(client_io), "pair-test"));
+            let record = if once {
+                client.pair_once("HOST-ID", "BUID", Some("host")).await
+            } else {
+                client.pair("HOST-ID", "BUID", Some("host")).await
+            }
+            .unwrap();
+
+            let requests = device.await.unwrap();
+            assert_eq!(requests.len(), expected_requests);
+            for request in &requests {
+                let sent = request.get("PairRecord").unwrap().as_dictionary().unwrap();
+                let mut keys: Vec<_> = sent.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    [
+                        "DeviceCertificate",
+                        "DevicePublicKey",
+                        "HostCertificate",
+                        "HostID",
+                        "RootCertificate",
+                        "SystemBUID",
+                        "WiFiMACAddress",
+                    ]
+                );
+            }
+
+            // The record this host keeps still has both keys, and what the device answered
+            let saved: plist::Dictionary = plist::from_bytes(&record.serialize().unwrap()).unwrap();
+            let data = |key: &str| saved.get(key).and_then(Value::as_data).unwrap();
+            assert!(data("HostPrivateKey").starts_with(b"-----BEGIN PRIVATE KEY-----"));
+            assert_eq!(data("RootPrivateKey"), data("HostPrivateKey"));
+            assert_eq!(data("EscrowBag"), [7u8; 32]);
+        }
     }
 }
